@@ -69,6 +69,9 @@ Type: `object`
 
 This will be the [`properties`](https://json-schema.org/understanding-json-schema/reference/object.html#properties) object of the JSON schema. That is, define `schema` as an object where each key is the name of your data's property and each value is a JSON schema used to validate that property.
 
+> [!NOTE]
+> The ajv dependency may cause CSP violations. See [Can I use `conf` with strict Content Security Policy (CSP)?](#can-i-use-conf-with-strict-content-security-policy-csp).
+
 Example:
 
 ```js
@@ -187,7 +190,7 @@ const store = new Conf({
 ```
 
 > [!NOTE]
-> The version the migrations use refers to the **project version** by default. If you want to change this behavior, specify the [`projectVersion`](#projectVersion) option.
+> The version the migrations use refers to the **project version** by default. If you want to change this behavior, specify the [`projectVersion`](#projectversion) option.
 
 In async [`mode`](#mode), a handler can be async:
 
@@ -211,7 +214,7 @@ The function receives the store as the first argument and a context object as th
 - `fromVersion` - The version the migration step is being migrated from.
 - `toVersion` - The version the migration step is being migrated to.
 - `finalVersion` - The final version after all the migrations are applied.
-- `versions` - All the versions with a migration step.
+- `versions` - The versions that will run in this migration pass.
 
 This can be useful for logging purposes, preparing migration data, etc.
 
@@ -447,7 +450,7 @@ const config = new Conf({
 });
 
 config.set({
-	`foo.bar.foobar`: '🦄'
+	'foo.bar.foobar': '🦄'
 });
 
 console.log(config.get('foo.bar.foobar'));
@@ -470,7 +473,7 @@ Default: `0o666`
 
 The [mode](https://en.wikipedia.org/wiki/File-system_permissions#Numeric_notation) used when creating the config file.
 
-The mode is modified by the [process umask](https://en.wikipedia.org/wiki/Umask). With the typical umask of `0o022`, the default results in `0o644`. Config files are also stored in the user's home directory (`~/.config/`), which is typically protected.
+The mode is modified by the [process umask](https://en.wikipedia.org/wiki/Umask). With the typical umask of `0o022`, the default results in `0o644`. Config files are also stored in a location that is typically protected already, so the default is usually fine.
 
 You would usually not need this, but it could be useful if you use a custom `cwd`. Setting `0o600` would make the file only readable by the owner.
 
@@ -584,6 +587,16 @@ Returns a function which you can use to unsubscribe:
 const unsubscribe = config.onDidAnyChange(callback);
 
 unsubscribe();
+```
+
+#### .events
+
+An [`EventTarget`](https://developer.mozilla.org/en-US/docs/Web/API/EventTarget) that dispatches a `change` event whenever the config changes. This is what `.onDidChange()` and `.onDidAnyChange()` listen on, and it is there if you want to listen directly:
+
+```js
+config.events.addEventListener('change', () => {
+	console.log('The config changed');
+});
 ```
 
 #### .size
