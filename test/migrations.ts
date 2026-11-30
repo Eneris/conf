@@ -439,6 +439,48 @@ describe('Migrations', () => {
 			}, {message: 'Config schema violation: `a` must be number'});
 		});
 
+		it('initMigration - `clearInvalidConfig` clears a schema-invalid file when there are no `migrations` to fix it', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {count: 'not-a-number'});
+			let calls = 0;
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				clearInvalidConfig: true,
+				schema: {count: {type: 'number', default: 1}},
+				initMigration() {
+					calls++;
+				},
+			});
+
+			assert.strictEqual(conf.get('count'), 1);
+			assert.strictEqual(calls, 0);
+		});
+
+		it('migrations - `clearInvalidConfig` still lets a migration repair a schema-invalid file', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {count: 'not-a-number'});
+			let seen: unknown;
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				clearInvalidConfig: true,
+				schema: {count: {type: 'number', default: 1}},
+				migrations: {
+					'1.0.0'(store) {
+						// The file content reaches the migration as it is on disk, not cleared and not validated
+						seen = store.get('count');
+						store.set('count', 5);
+					},
+				},
+			});
+
+			assert.strictEqual(seen, 'not-a-number');
+			assert.strictEqual(conf.get('count'), 5);
+		});
+
 		it('initMigration - runs again when the config file was deleted', () => {
 			const cwd = createTempDirectory();
 			let calls = 0;
@@ -2168,6 +2210,26 @@ describe('Migrations', () => {
 
 			await assert.rejects(conf.load(), {message: 'Config schema violation: `a` must be number'});
 			assert.throws(() => conf.get('a'), {message: /not loaded/});
+		});
+
+		it('async initMigration - `clearInvalidConfig` clears a schema-invalid file when there are no `migrations` to fix it', async () => {
+			const {cwd} = createStoreFile({count: 'not-a-number'});
+			let calls = 0;
+
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				clearInvalidConfig: true,
+				schema: {count: {type: 'number', default: 1}},
+				async initMigration() {
+					calls++;
+				},
+			});
+
+			await conf.load();
+			assert.strictEqual(conf.get('count'), 1);
+			assert.strictEqual(calls, 0);
 		});
 
 		it('async initMigration - does not run for a config file that already exists', async () => {

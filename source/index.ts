@@ -788,7 +788,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		this.#internalBackup = undefined;
 
 		try {
-			this._setCacheFromFile(fs.readFileSync(this.path).toString(), !this.#isInMigration);
+			// As in `_readAsync()`, only data that versioned migrations still have to fix is not validated
+			this._setCacheFromFile(fs.readFileSync(this.path).toString(), !(this.#isInMigration && this.#options.migrations));
 			this.#isNewStore = false;
 		} catch (error: unknown) {
 			if ((error as any)?.code === 'ENOENT') {
