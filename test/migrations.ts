@@ -384,6 +384,179 @@ describe('Migrations', () => {
 			}, {message: 'Please specify the `projectVersion` option.'});
 		});
 
+		it('initMigration - sees the defaults and writes them together with its own changes', () => {
+			const cwd = createTempDirectory();
+			let seen: unknown;
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				defaults: {fromDefaults: true},
+				initMigration(store) {
+					seen = store.get('fromDefaults');
+					store.set('initialized', true);
+				},
+			});
+
+			assert.strictEqual(seen, true);
+			assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {
+				fromDefaults: true,
+				initialized: true,
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+		});
+
+		it('initMigration - leaves an existing store with only `initMigration` alone on every later construction', () => {
+			const cwd = createTempDirectory();
+			let calls = 0;
+			const createConf = (projectVersion: string) => new Conf({
+				cwd,
+				projectVersion,
+				initMigration() {
+					calls++;
+				},
+			});
+
+			createConf('1.0.0').set('user', 'kept');
+			createConf('1.0.0');
+			const third = createConf('2.0.0');
+
+			assert.strictEqual(calls, 1);
+			assert.strictEqual(third.get('user'), 'kept');
+			assert.strictEqual(third.has('__internal__'), false);
+		});
+
+		it('initMigration - the schema is checked after it ran', () => {
+			assert.throws(() => {
+				new Conf({
+					cwd: createTempDirectory(),
+					projectVersion: '1.0.0',
+					schema: {a: {type: 'number', default: 1}},
+					initMigration(store) {
+						store.set('a', 'not-a-number' as any);
+					},
+				});
+			}, {message: 'Config schema violation: `a` must be number'});
+		});
+
+		it('initMigration - runs again when the config file was deleted', () => {
+			const cwd = createTempDirectory();
+			let calls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				initMigration() {
+					calls++;
+				},
+			});
+
+			const conf = createConf();
+			fs.rmSync(conf.path);
+			createConf();
+
+			// Documented contract: init runs again only when the file is gone
+			assert.strictEqual(calls, 2);
+		});
+
+		it('a store with `projectVersion` but neither `migrations` nor `initMigration` writes no file without a change', () => {
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				projectVersion: '1.0.0',
+				defaults: {},
+			});
+
+			assert.strictEqual(fs.existsSync(conf.path), false);
+		});
+
+		it('migrations - the recorded version survives every write path while hidden from readers', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {legacy: 'value'});
+			let calls = 0;
+			const createConf = () => new Conf<Record<string, any>>({
+				cwd,
+				projectVersion: '1.0.0',
+				defaults: {nested: {value: 'default'}, list: [1]},
+				migrations: {
+					'1.0.0'() {
+						calls++;
+					},
+				},
+			});
+
+			const conf = createConf();
+			assert.strictEqual(calls, 1);
+
+			const writes: Record<string, () => void> = {
+				'set(key, value)'() {
+					conf.set('a', 1);
+				},
+				'set(object)'() {
+					conf.set({a: 1, b: 2});
+				},
+				'delete'() {
+					conf.delete('a');
+				},
+				'merge'() {
+					conf.merge('nested', {other: true});
+				},
+				'mutate'() {
+					conf.mutate('list', (list: number[]) => [...list, 2]);
+				},
+				'appendToArray'() {
+					conf.appendToArray('list', 3);
+				},
+				'reset'() {
+					conf.reset('nested.value');
+				},
+				'clear'() {
+					conf.clear();
+				},
+				'store = {}'() {
+					conf.store = {};
+				},
+			};
+
+			for (const [name, write] of Object.entries(writes)) {
+				write();
+
+				assert.strictEqual(getMigrationVersion(conf), '1.0.0', `version lost after ${name}`);
+				assert.strictEqual(conf.has('__internal__'), false, `${name} exposed the internal key`);
+				assert.ok(!Object.keys(conf.store).includes('__internal__'), `${name} exposed the internal key through store`);
+			}
+
+			// Reopening re-runs nothing, so the version was never lost on the way
+			createConf();
+			assert.strictEqual(calls, 1);
+		});
+
+		it('migrations - the recorded version survives a failed write and a rejected whole-store assignment', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {a: 1});
+			let calls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				schema: {a: {type: 'number'}},
+				migrations: {
+					'1.0.0'() {
+						calls++;
+					},
+				},
+			});
+
+			const conf = createConf();
+			assert.throws(() => {
+				conf.set('a', 'nope' as any);
+			}, {message: /Config schema violation/});
+			assert.throws(() => {
+				conf.store = {a: 'nope'} as any;
+			}, {message: /Config schema violation/});
+
+			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
+			createConf();
+			assert.strictEqual(calls, 1);
+		});
+
 		it('should not move the recorded version backwards when an older project version opens the store', () => {
 			const cwd = createTempDirectory();
 			createExistingConfig(cwd, {seed: true});
@@ -1897,6 +2070,231 @@ describe('Migrations', () => {
 			});
 
 			await assert.rejects(conf.load(), {message: 'Please specify the `projectVersion` option.'});
+		});
+
+		it('async initMigration - sees the defaults and writes them together with its own changes', async () => {
+			let seen: unknown;
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				mode: 'async',
+				projectVersion: '1.0.0',
+				defaults: {fromDefaults: true},
+				async initMigration(store) {
+					seen = store.get('fromDefaults');
+					store.set('initialized', true);
+				},
+			});
+
+			await conf.load();
+			await conf.flush();
+
+			assert.strictEqual(seen, true);
+			assert.deepStrictEqual(readStoreFile(conf.path), {
+				fromDefaults: true,
+				initialized: true,
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+		});
+
+		it('async initMigration - rolls back, rejects `load()` and does not run again when it throws', async () => {
+			const cwd = createTempDirectory();
+			let calls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				async initMigration(store) {
+					calls++;
+					store.set('partial', true);
+					await delay(5);
+					throw new Error('init failed');
+				},
+			});
+
+			const conf = createConf();
+			await assert.rejects(conf.load(), {
+				message: /^Something went wrong during the migration!.*init failed$/,
+			});
+			assert.throws(() => conf.get('partial'), {message: /not loaded/});
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+			// Nothing of the failed init is on disk, and the recorded version keeps it from running again
+			assert.deepStrictEqual(readStoreFile(conf.path), {
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+
+			const reopened = createConf();
+			await reopened.load();
+			assert.strictEqual(calls, 1);
+			assert.strictEqual(reopened.get('partial'), undefined);
+		});
+
+		it('async initMigration - leaves an existing store with only `initMigration` alone on every later load', async () => {
+			const cwd = createTempDirectory();
+			let calls = 0;
+			const createConf = (projectVersion: string) => new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion,
+				async initMigration() {
+					calls++;
+				},
+			});
+
+			const first = createConf('1.0.0');
+			await first.load();
+			first.set('user', 'kept');
+			await first.flush();
+
+			await createConf('1.0.0').load();
+			const third = createConf('2.0.0');
+			await third.load();
+
+			assert.strictEqual(calls, 1);
+			assert.strictEqual(third.get('user'), 'kept');
+			assert.strictEqual(third.has('__internal__'), false);
+		});
+
+		it('async initMigration - the schema is checked after it ran', async () => {
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				mode: 'async',
+				projectVersion: '1.0.0',
+				schema: {a: {type: 'number', default: 1}},
+				async initMigration(store) {
+					store.set('a', 'not-a-number' as any);
+				},
+			});
+
+			await assert.rejects(conf.load(), {message: 'Config schema violation: `a` must be number'});
+			assert.throws(() => conf.get('a'), {message: /not loaded/});
+		});
+
+		it('async initMigration - does not run for a config file that already exists', async () => {
+			const {cwd} = createStoreFile({foo: 'bar'});
+			let calls = 0;
+
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				async initMigration() {
+					calls++;
+				},
+			});
+
+			await conf.load();
+			assert.strictEqual(calls, 0);
+			assert.strictEqual(conf.get('foo'), 'bar');
+		});
+
+		it('async migrations - the recorded version survives every write path once loaded', async () => {
+			const {cwd} = createStoreFile({legacy: 'value'});
+			let calls = 0;
+			const createConf = () => new Conf<Record<string, any>>({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				defaults: {nested: {value: 'default'}, list: [1]},
+				migrations: {
+					'1.0.0'() {
+						calls++;
+					},
+				},
+			});
+
+			const conf = createConf();
+
+			// Before `load()` a write is refused and the file stays as it was
+			assert.throws(() => {
+				conf.store = {};
+			}, {message: /not loaded/});
+			assert.deepStrictEqual(readStoreFile(conf.path), {legacy: 'value'});
+
+			await conf.load();
+			assert.strictEqual(calls, 1);
+
+			const writes: Record<string, () => void> = {
+				'set(key, value)'() {
+					conf.set('a', 1);
+				},
+				'set(object)'() {
+					conf.set({a: 1, b: 2});
+				},
+				'delete'() {
+					conf.delete('a');
+				},
+				'merge'() {
+					conf.merge('nested', {other: true});
+				},
+				'mutate'() {
+					conf.mutate('list', (list: number[]) => [...list, 2]);
+				},
+				'appendToArray'() {
+					conf.appendToArray('list', 3);
+				},
+				'reset'() {
+					conf.reset('nested.value');
+				},
+				'clear'() {
+					conf.clear();
+				},
+				'store = {}'() {
+					conf.store = {};
+				},
+			};
+
+			for (const [name, write] of Object.entries(writes)) {
+				write();
+
+				// eslint-disable-next-line no-await-in-loop
+				await conf.flush();
+				assert.strictEqual(getMigrationVersion(conf), '1.0.0', `version lost after ${name}`);
+				assert.strictEqual(conf.has('__internal__'), false, `${name} exposed the internal key`);
+				assert.ok(!Object.keys(conf.store).includes('__internal__'), `${name} exposed the internal key through store`);
+			}
+
+			// Reopening re-runs nothing, so the version was never lost on the way
+			await createConf().load();
+			assert.strictEqual(calls, 1);
+		});
+
+		it('async migrations - should run the steps between two versions exactly once across a downgrade and an upgrade', async () => {
+			const {cwd} = createStoreFile({seed: true});
+			const ran: string[] = [];
+			const createConf = (projectVersion: string) => new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion,
+				migrations: {
+					'1.5.0'() {
+						ran.push('1.5.0');
+					},
+					async '2.0.0'() {
+						ran.push('2.0.0');
+					},
+					'3.0.0'() {
+						ran.push('3.0.0');
+					},
+				},
+			});
+
+			const upgraded = createConf('3.0.0');
+			await upgraded.load();
+			await upgraded.flush();
+			assert.deepStrictEqual(ran, ['1.5.0', '2.0.0', '3.0.0']);
+
+			ran.length = 0;
+			const downgraded = createConf('2.0.0');
+			await downgraded.load();
+			await downgraded.flush();
+			assert.deepStrictEqual(ran, []);
+			assert.strictEqual(getMigrationVersion(downgraded), '3.0.0');
+
+			const upgradedAgain = createConf('3.0.0');
+			await upgradedAgain.load();
+			assert.deepStrictEqual(ran, []);
+			assert.strictEqual(getMigrationVersion(upgradedAgain), '3.0.0');
 		});
 
 		it('async migrations - `projectVersion` is required', async () => {

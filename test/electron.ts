@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import {app, safeStorage} from 'electron';
 import Conf from '../source/index.js';
@@ -109,5 +110,45 @@ export async function test4SchemaValidation() {
 	assert.strictEqual(conf.get('name'), 'test-app');
 
 	await conf.flush();
+	runRegisteredCleanups();
+}
+
+export async function test5InitMigration() {
+	await app.whenReady();
+
+	const cwd = createTempDirectory();
+	const encryption = createSafeStorageEncryption();
+	let calls = 0;
+	const createConf = () => trackConf(new Conf({
+		cwd,
+		projectVersion: '1.0.0',
+		encryption,
+		async initMigration(store) {
+			calls++;
+			store.set('initialized', true);
+		},
+	}));
+
+	const conf1 = createConf();
+	await conf1.load();
+	assert.strictEqual(calls, 1, 'initMigration should run once for a store created from scratch');
+	assert.strictEqual(conf1.get('initialized'), true);
+	await conf1.flush();
+
+	// The file is encrypted, and the recorded version is inside it
+	const decrypted = JSON.parse(safeStorage.decryptString(fs.readFileSync(conf1.path))) as {
+		initialized?: boolean;
+		__internal__?: {migrations?: {version?: string}};
+	};
+	assert.strictEqual(decrypted.initialized, true);
+	assert.strictEqual(decrypted.__internal__?.migrations?.version, '1.0.0');
+
+	const conf2 = createConf();
+	await conf2.load();
+	assert.strictEqual(calls, 1, 'initMigration should not run again for an existing encrypted store');
+	assert.strictEqual(conf2.get('initialized'), true);
+	assert.strictEqual(conf2.has('__internal__'), false);
+
+	resetTrackedConfs();
 	runRegisteredCleanups();
 }

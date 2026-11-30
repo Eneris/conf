@@ -22,6 +22,7 @@ const tests = [
 	'test2EncryptDecrypt',
 	'test3Persistence',
 	'test4SchemaValidation',
+	'test5InitMigration',
 ];
 
 let totalPassed = 0;
