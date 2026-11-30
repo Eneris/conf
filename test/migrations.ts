@@ -16,6 +16,7 @@ import {
 	assertions,
 	invalidDataScenarios,
 	createTempDirectory,
+	createNullProtoObject,
 	getMigrationVersion,
 	until,
 } from './_utilities.js';
@@ -342,7 +343,7 @@ describe('Migrations', () => {
 		it('migrations - should not create migration metadata when migrations are not needed', () => {
 			const cwd = createTempDirectory();
 			const conf = new Conf({cwd, projectVersion: '1.0.0'});
-			assert.ok(!conf.has('__internal__'));
+			assert.strictEqual(fs.existsSync(conf.path), false);
 		});
 
 		it('migrations error handling - should rollback changes if a migration failed', () => {
@@ -425,6 +426,81 @@ describe('Migrations', () => {
 			assert.strictEqual(getMigrationVersion(conf), '2.0.0');
 		});
 
+		it('migrations - should not expose the internal key', () => {
+			const store = new Conf({
+				cwd: createTempDirectory(),
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						store.set('foo', 'bar');
+					},
+				},
+			});
+
+			assert.deepStrictEqual(store.store, createNullProtoObject({foo: 'bar'}));
+			assert.strictEqual(store.get('__internal__'), undefined);
+			assert.strictEqual(store.has('__internal__'), false);
+			assert.strictEqual(store.size, 1);
+			assert.deepStrictEqual([...store], [['foo', 'bar']]);
+
+			// The version is still persisted.
+			assert.strictEqual(getMigrationVersion(store), '1.0.0');
+		});
+
+		it('migrations - does not leak the internal key to the object it was given when an assignment fails', () => {
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				projectVersion: '1.0.0',
+				schema: {a: {type: 'number', default: 1}},
+				migrations: {
+					'1.0.0'() {
+						// Only here so the config has an internal key.
+					},
+				},
+			});
+
+			const handedBack = conf.store;
+			handedBack.a = 'not-a-number';
+
+			assert.throws(() => {
+				conf.store = handedBack;
+			}, {message: 'Config schema violation: `a` must be number'});
+
+			assert.ok(!('__internal__' in handedBack));
+			assert.strictEqual(conf.get('a'), 1);
+			assert.deepStrictEqual([...conf], [['a', 1]]);
+			assert.strictEqual(conf.size, 1);
+		});
+
+		it('migrations - keeps `__internal__` on disk across a whole-store write while hidden from readers', () => {
+			const cwd = createTempDirectory();
+			let migrationCalls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'() {
+						migrationCalls++;
+					},
+				},
+			});
+
+			const conf = createConf();
+			conf.store = {foo: 1};
+
+			assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 1}));
+			assert.deepStrictEqual([...conf], [['foo', 1]]);
+			assert.strictEqual(conf.has('__internal__'), false);
+			assert.strictEqual(conf.get('__internal__'), undefined);
+			assert.strictEqual(conf.size, 1);
+			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
+
+			// The recorded version survived the write, so reopening runs no migration again
+			const callsBeforeReopen = migrationCalls;
+			createConf();
+			assert.strictEqual(migrationCalls, callsBeforeReopen);
+		});
+
 		it('migrations - should preserve internal data when store is overwritten', () => {
 			const cwd = createTempDirectory();
 
@@ -445,8 +521,7 @@ describe('Migrations', () => {
 			conf1.store = {newData: 'test'} as any;
 
 			// Verify internal data was preserved
-			const internal = conf1.get('__internal__') as any;
-			assert.strictEqual(internal.migrations.version, '1.0.0');
+			assert.strictEqual(getMigrationVersion(conf1), '1.0.0');
 		});
 
 		it('migrations - should preserve internal data when store is set to empty object', () => {
@@ -468,8 +543,7 @@ describe('Migrations', () => {
 			conf.store = {} as any;
 
 			// Verify internal data was preserved
-			const internal = conf.get('__internal__') as any;
-			assert.strictEqual(internal.migrations.version, '1.0.0');
+			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
 		});
 
 		it('migrations - should preserve internal data without dot notation access', () => {
@@ -490,8 +564,7 @@ describe('Migrations', () => {
 			conf.store = {newData: 'test'} as any;
 
 			// Verify internal data was preserved
-			const internal2 = conf.get('__internal__') as any;
-			assert.strictEqual(internal2.migrations.version, '1.0.0');
+			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
 		});
 	});
 
@@ -889,6 +962,39 @@ describe('Migrations', () => {
 
 		const readStoreFile = (configPath: string): unknown => JSON.parse(fs.readFileSync(configPath, 'utf8'));
 
+		it('async migrations - keeps `__internal__` on disk across a whole-store write while hidden from readers', async () => {
+			const cwd = createTempDirectory();
+			let migrationCalls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'() {
+						migrationCalls++;
+					},
+				},
+			});
+
+			const conf = createConf();
+			await conf.load();
+			conf.store = {foo: 1};
+
+			assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 1}));
+			assert.deepStrictEqual([...conf], [['foo', 1]]);
+			assert.strictEqual(conf.has('__internal__'), false);
+			assert.strictEqual(conf.get('__internal__'), undefined);
+			assert.strictEqual(conf.size, 1);
+
+			await conf.flush();
+			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
+
+			// The recorded version survived the write, so reopening runs no migration again
+			const callsBeforeReopen = migrationCalls;
+			await createConf().load();
+			assert.strictEqual(migrationCalls, callsBeforeReopen);
+		});
+
 		it('async migrations - awaits every hook and migration in version order', async () => {
 			const log: string[] = [];
 			const cwd = createTempDirectory();
@@ -929,9 +1035,9 @@ describe('Migrations', () => {
 			]);
 			assert.strictEqual(conf.get('first'), true);
 			assert.strictEqual(conf.get('second'), true);
-			assert.strictEqual(getMigrationVersion(conf), '2.0.0');
 
 			await conf.flush();
+			assert.strictEqual(getMigrationVersion(conf), '2.0.0');
 			assert.deepStrictEqual(readStoreFile(conf.path), {
 				first: true,
 				second: true,

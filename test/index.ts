@@ -19,6 +19,7 @@ import {
 	resetTrackedConfs,
 	nextProjectName,
 	createNullProtoObject,
+	getMigrationVersion,
 } from './_utilities.js';
 
 const fixture = '🦄';
@@ -1158,9 +1159,7 @@ describe('Conf', () => {
 
 		// Verify migration was applied and internal data exists
 		assert.strictEqual(conf.get('foo'), 'test');
-		const internalBefore = conf.get('__internal__');
-		assert.ok(internalBefore);
-		assert.strictEqual((internalBefore as any).migrations.version, '1.0.0');
+		assert.strictEqual(getMigrationVersion(conf), '1.0.0');
 
 		// Try to set an invalid value that should fail validation
 		assert.throws(() => {
@@ -1168,9 +1167,7 @@ describe('Conf', () => {
 		}, {message: 'Config schema violation: `foo` must NOT have more than 5 characters'});
 
 		// Verify internal properties are still preserved after validation failure
-		const internalAfter = conf.get('__internal__');
-		assert.ok(internalAfter);
-		assert.strictEqual((internalAfter as any).migrations.version, '1.0.0');
+		assert.strictEqual(getMigrationVersion(conf), '1.0.0');
 
 		// Verify the store wasn't corrupted - old value should remain
 		assert.strictEqual(conf.get('foo'), 'test');
@@ -1181,9 +1178,7 @@ describe('Conf', () => {
 		}, {message: 'Config schema violation: `bar` must be >= 0'});
 
 		// Verify internal properties still exist
-		const internalFinal = conf.get('__internal__');
-		assert.ok(internalFinal);
-		assert.strictEqual((internalFinal as any).migrations.version, '1.0.0');
+		assert.strictEqual(getMigrationVersion(conf), '1.0.0');
 	});
 
 	it('schema - invalid write to config file', () => {

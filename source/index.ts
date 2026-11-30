@@ -502,8 +502,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	Get the item count.
 	*/
 	get size(): number {
-		const entries = Object.keys(this.store);
-		return entries.filter(key => !this._isReservedKeyPath(key)).length;
+		return Object.keys(this.store).length;
 	}
 
 	/**
@@ -529,7 +528,17 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			this._read();
 		}
 
-		return cloneWithNullProto(this.#cache!);
+		const store = cloneWithNullProto(this.#cache!);
+
+		// The keys this module keeps for its own bookkeeping stay in the cache and the file, but never reach the public API.
+		for (const key of Object.keys(store)) {
+			if (this._isReservedKeyPath(key)) {
+				// eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+				delete (store as Record<string, unknown>)[key];
+			}
+		}
+
+		return store;
 	}
 
 	set store(value: T) {
@@ -540,6 +549,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			this.#internalBackup = getProperty(value, INTERNAL_KEY);
 		} else if (this.#internalBackup) {
 			try {
+				// Copy first. The caller's object must not be changed, and it may be the object the `store` getter handed out, which must never contain the internal key.
+				value = Object.assign(createPlainObject(), value);
 				// Read directly from file to avoid recursion during migration
 				setProperty(value, INTERNAL_KEY, this.#internalBackup);
 			} catch {
@@ -564,9 +575,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 	* [Symbol.iterator](): IterableIterator<[keyof T, T[keyof T]]> {
 		for (const [key, value] of Object.entries(this.store)) {
-			if (!this._isReservedKeyPath(key)) {
-				yield [key, value];
-			}
+			yield [key, value];
 		}
 	}
 
@@ -923,8 +932,9 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	// It yields what each `beforeEachMigration` hook and each migration returns. Sync mode ignores the yielded values.
 	// Async mode awaits each one and throws a rejection back in at the `yield`, where the `catch` below handles it like a synchronous throw.
 	private * _migrate(migrations: Migrations<T>, versionToMigrate: string, beforeEachMigration?: BeforeEachMigrationCallback<T>): Generator<unknown, void, undefined> {
+		// Read the version from the cache, since the `store` getter removes the key it is stored under.
 		// An earlier version could leave a range in the file when a migration failed partway through. A range cannot be compared as a version, so treat it as unknown and let the migrations run again.
-		const storedVersion = this._get(MIGRATION_KEY, '0.0.0');
+		const storedVersion = getProperty(this.#cache!, MIGRATION_KEY, '0.0.0');
 		let previousMigratedVersion = this._isVersionInRangeFormat(storedVersion) ? '0.0.0' : storedVersion;
 
 		const newerVersions = Object.keys(migrations)
@@ -1198,7 +1208,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			try {
 				assert.deepEqual(fileStore, storeWithDefaults);
 			} catch {
-				this._write(storeWithDefaults);
+				// Through the setter, so the internal key the getter left out is kept
+				this.store = storeWithDefaults;
 			}
 
 			yield * this._migrate(migrations, projectVersion, options.beforeEachMigration);
