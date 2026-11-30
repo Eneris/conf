@@ -155,7 +155,7 @@ export type Options<T extends Record<string, unknown>> = {
 
 	The store keeps its migration bookkeeping in the config file under a reserved `__internal__` key. It is not exposed through `.store`, `.get()`, `.has()` or iteration.
 
-	Migrations do not run for a config file that does not exist yet. There is no old data to migrate, so the store starts at the current project version. A config file that exists but has no recorded version is still migrated, which covers an app that shipped before it had migrations.
+	Migrations do not run for a config file that does not exist yet. There is no old data to migrate, so the store starts at the current project version. A config file that exists but has no recorded version is still migrated, which covers an app that shipped before it had migrations. For setup work on a store created from scratch, use `initMigration`.
 
 	Note: The version the migrations use refers to the __project version__ by default. If you want to change this behavior, specify the `projectVersion` option.
 
@@ -236,6 +236,32 @@ export type Options<T extends Record<string, unknown>> = {
 	```
 	*/
 	beforeEachMigration?: BeforeEachMigrationCallback<T>;
+
+	/**
+	A function that runs once for a config file created from scratch, after the defaults are applied and the `projectVersion` is recorded. It receives the store, like a migration.
+
+	It requires the `projectVersion` option. The `migrations` and `beforeEachMigration` do not run for such a store.
+
+	In async `mode`, `.load()` awaits it. In sync `mode`, a returned promise is not awaited.
+
+	When it throws, its changes are rolled back and the error is rethrown. It does not run again, since the recorded version is already written. It runs again only if the config file is deleted or its first write fails.
+
+	@default undefined
+
+	@example
+	```
+	import Conf from 'conf';
+
+	const config = new Conf({
+		projectName: 'foo',
+		projectVersion: …,
+		initMigration: store => {
+			store.set('firstRun', new Date().toISOString());
+		}
+	});
+	```
+	*/
+	initMigration?: Migrations<T>[string];
 
 	/**
 	__You most likely don't need this. Please don't use it unless you really have to. By default, it will pick the optimal location by adhering to system conventions. You are very likely to get this wrong and annoy users.__

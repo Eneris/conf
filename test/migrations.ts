@@ -247,6 +247,143 @@ describe('Migrations', () => {
 			assert.strictEqual(getMigrationVersion(conf), '2.0.0');
 		});
 
+		it('initMigration - runs for a store created from scratch and keeps its changes', () => {
+			const cwd = createTempDirectory();
+			let calls = 0;
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				initMigration(store) {
+					calls++;
+					store.set('initialized', true);
+				},
+			});
+
+			assert.strictEqual(calls, 1);
+			assert.strictEqual(conf.get('initialized'), true);
+			assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {
+				initialized: true,
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+		});
+
+		it('initMigration - does not run for a config file that already exists', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {foo: 'bar'});
+			let calls = 0;
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				initMigration() {
+					calls++;
+				},
+			});
+
+			assert.strictEqual(calls, 0);
+			assert.strictEqual(conf.get('foo'), 'bar');
+		});
+
+		it('initMigration - does not run again on the next construction', () => {
+			const cwd = createTempDirectory();
+			let calls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				initMigration(store) {
+					calls++;
+					store.set('initialized', true);
+				},
+			});
+
+			createConf();
+			const conf = createConf();
+
+			assert.strictEqual(calls, 1);
+			assert.strictEqual(conf.get('initialized'), true);
+		});
+
+		it('initMigration - a no-op init without `migrations` or `defaults` still creates the file once', () => {
+			const cwd = createTempDirectory();
+			let calls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				initMigration() {
+					calls++;
+				},
+			});
+
+			const conf = createConf();
+			assert.strictEqual(fs.existsSync(conf.path), true);
+			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
+
+			createConf();
+			assert.strictEqual(calls, 1);
+		});
+
+		it('initMigration - runs instead of `migrations` and `beforeEachMigration` for a new store', () => {
+			const cwd = createTempDirectory();
+			const ran: string[] = [];
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '2.0.0',
+				beforeEachMigration() {
+					ran.push('beforeEachMigration');
+				},
+				migrations: {
+					'1.0.0'() {
+						ran.push('1.0.0');
+					},
+					'2.0.0'() {
+						ran.push('2.0.0');
+					},
+				},
+				initMigration() {
+					ran.push('initMigration');
+				},
+			});
+
+			assert.deepStrictEqual(ran, ['initMigration']);
+			assert.strictEqual(getMigrationVersion(conf), '2.0.0');
+		});
+
+		it('initMigration - rolls back and rethrows when it throws, and does not run again', () => {
+			const cwd = createTempDirectory();
+			let calls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				initMigration(store) {
+					calls++;
+					store.set('partial', true);
+					throw new Error('init failed');
+				},
+			});
+
+			assert.throws(() => {
+				createConf();
+			}, (error: Error) => error.message.startsWith('Something went wrong during the migration!') && error.message.endsWith('init failed'));
+
+			const data = JSON.parse(fs.readFileSync(path.join(cwd, 'config.json'), 'utf8')) as Record<string, unknown>;
+			assert.deepStrictEqual(data, {__internal__: {migrations: {version: '1.0.0'}}});
+
+			const conf = createConf();
+			assert.strictEqual(calls, 1);
+			assert.strictEqual(conf.get('partial'), undefined);
+		});
+
+		it('initMigration - requires `projectVersion`', () => {
+			assert.throws(() => {
+				new Conf({
+					cwd: createTempDirectory(),
+					initMigration() {},
+				});
+			}, {message: 'Please specify the `projectVersion` option.'});
+		});
+
 		it('migrations - should save the project version when a migration occurs', () => {
 			const cwd = createTempDirectory();
 			createExistingConfig(cwd);
@@ -1535,6 +1672,105 @@ describe('Migrations', () => {
 			});
 			await assert.rejects(invalid.load(), {message: /Config schema violation/});
 			assert.throws(() => invalid.get('port'), {message: /not loaded/});
+		});
+
+		it('async initMigration - `load()` awaits it', async () => {
+			let finished = false;
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				mode: 'async',
+				projectVersion: '1.0.0',
+				async initMigration() {
+					await delay(20);
+					finished = true;
+				},
+			});
+
+			await conf.load();
+			assert.strictEqual(finished, true);
+		});
+
+		it('async initMigration - its changes are kept and written', async () => {
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				mode: 'async',
+				projectVersion: '1.0.0',
+				async initMigration(store) {
+					await delay(5);
+					store.set('initialized', true);
+				},
+			});
+
+			await conf.load();
+			assert.strictEqual(conf.get('initialized'), true);
+
+			await conf.flush();
+			assert.deepStrictEqual(readStoreFile(conf.path), {
+				initialized: true,
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+		});
+
+		it('async initMigration - a no-op init without `migrations` still creates the file once', async () => {
+			const cwd = createTempDirectory();
+			let calls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				async initMigration() {
+					calls++;
+				},
+			});
+
+			const conf = createConf();
+			await conf.load();
+			await conf.flush();
+			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
+
+			await createConf().load();
+			assert.strictEqual(calls, 1);
+		});
+
+		it('async initMigration - removes sibling files once for an encrypted store', async () => {
+			const cwd = createTempDirectory();
+			const siblings = [path.join(cwd, 'pushStore.json'), path.join(cwd, 'remoteConfigStore.json')];
+			for (const sibling of siblings) {
+				fs.writeFileSync(sibling, '{}');
+			}
+
+			let calls = 0;
+			const createConf = () => new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				encryption: {
+					encrypt: async data => Buffer.from(data),
+					decrypt: async data => data.toString(),
+				},
+				async initMigration(store) {
+					calls++;
+					const directory = path.dirname(store.path);
+					await Promise.all(['pushStore.json', 'remoteConfigStore.json'].map(async name => fs.promises.rm(path.join(directory, name), {force: true})));
+				},
+			});
+
+			const conf = createConf();
+			await conf.load();
+			assert.deepStrictEqual(siblings.map(sibling => fs.existsSync(sibling)), [false, false]);
+
+			await conf.flush();
+			await createConf().load();
+			assert.strictEqual(calls, 1);
+		});
+
+		it('async initMigration - requires `projectVersion`', async () => {
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				mode: 'async',
+				async initMigration() {},
+			});
+
+			await assert.rejects(conf.load(), {message: 'Please specify the `projectVersion` option.'});
 		});
 
 		it('async migrations - `projectVersion` is required', async () => {

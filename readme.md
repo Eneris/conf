@@ -187,7 +187,7 @@ The `migrations` object should consist of a key-value pair of `'version': handle
 
 The store keeps its migration bookkeeping in the config file under a reserved `__internal__` key. It is not exposed through `.store`, `.get()`, `.has()` or iteration.
 
-Migrations do not run for a config file that does not exist yet. There is no old data to migrate, so the store starts at the current project version. A config file that exists but has no recorded version is still migrated, which covers an app that shipped before it had migrations.
+Migrations do not run for a config file that does not exist yet. There is no old data to migrate, so the store starts at the current project version. A config file that exists but has no recorded version is still migrated, which covers an app that shipped before it had migrations. For setup work on a store created from scratch, use [`initMigration`](#initmigration).
 
 Example:
 
@@ -274,6 +274,33 @@ const secondConfig = new Conf({
 		'1.0.1': store => {
 			store.set('debugPhase', true);
 		},
+	}
+});
+```
+
+#### initMigration
+
+Type: `Function`\
+Default: `undefined`
+
+A function that runs once for a config file created from scratch, after the defaults are applied and the [`projectVersion`](#projectversion) is recorded. It receives the store, like a migration.
+
+It requires the [`projectVersion`](#projectversion) option. The [`migrations`](#migrations) and [`beforeEachMigration`](#beforeeachmigration) do not run for such a store.
+
+In async [`mode`](#mode), [`.load()`](#load) awaits it. In sync mode, a returned promise is not awaited.
+
+When it throws, its changes are rolled back and the error is rethrown. It does not run again, since the recorded version is already written. It runs again only if the config file is deleted or its first write fails.
+
+Example:
+
+```js
+import Conf from 'conf';
+
+const config = new Conf({
+	projectName: 'foo',
+	projectVersion: …,
+	initMigration: store => {
+		store.set('firstRun', new Date().toISOString());
 	}
 });
 ```

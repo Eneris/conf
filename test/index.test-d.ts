@@ -229,6 +229,26 @@ new Conf({
 });
 // --
 
+// -- initMigration --
+new Conf<UnicornFoo>({
+	projectName: typeTestProjectName,
+	projectVersion: '1.0.0',
+	initMigration(store) {
+		expectTypeOf(store).toEqualTypeOf<Conf<UnicornFoo>>();
+		store.set('foo', 'bar');
+	},
+});
+
+new Conf<UnicornFoo>({
+	projectName: typeTestProjectName,
+	projectVersion: '1.0.0',
+	mode: 'async',
+	async initMigration(store) {
+		expectTypeOf(store).toEqualTypeOf<Conf<UnicornFoo>>();
+	},
+});
+// --
+
 // -- Async mode --
 const asyncConf = new Conf<UnicornFoo>({
 	projectName: typeTestProjectName,

@@ -949,10 +949,12 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		let storeBackup = cloneWithNullProto(this.store);
 
 		for (const version of newerVersions) {
-			try {
+			const fromVersion = previousMigratedVersion;
+
+			yield * this._runMigrationStep(storeBackup, function * () {
 				if (beforeEachMigration) {
 					yield beforeEachMigration(this, {
-						fromVersion: previousMigratedVersion,
+						fromVersion,
 						toVersion: version,
 						finalVersion: versionToMigrate,
 						versions: newerVersions,
@@ -966,20 +968,28 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 				if (!this._isVersionInRangeFormat(version)) {
 					this._set(MIGRATION_KEY, version);
 				}
+			});
 
-				previousMigratedVersion = version;
-				storeBackup = cloneWithNullProto(this.store);
-			} catch (error: unknown) {
-				// Restore backup (validation is skipped during migration)
-				this.store = storeBackup;
-
-				const errorMessage = error instanceof Error ? error.message : String(error);
-				throw new Error(`Something went wrong during the migration! Changes applied to the store until this failed migration will be restored. ${errorMessage}`);
-			}
+			previousMigratedVersion = version;
+			storeBackup = cloneWithNullProto(this.store);
 		}
 
 		if (this._isVersionInRangeFormat(previousMigratedVersion) || !semver.eq(previousMigratedVersion, versionToMigrate)) {
 			this._set(MIGRATION_KEY, versionToMigrate);
+		}
+	}
+
+	// Runs one migration step, a versioned migration with its `beforeEachMigration` hook or the `initMigration`.
+	// When the step throws, or rejects in async mode, the store goes back to `storeBackup` and the error is rethrown.
+	private * _runMigrationStep(storeBackup: T, step: (this: Conf<T>) => Generator<unknown, void, undefined>): Generator<unknown, void, undefined> {
+		try {
+			yield * step.call(this);
+		} catch (error: unknown) {
+			// Restore backup (validation is skipped during migration)
+			this.store = storeBackup;
+
+			const errorMessage = error instanceof Error ? error.message : String(error);
+			throw new Error(`Something went wrong during the migration! Changes applied to the store until this failed migration will be restored. ${errorMessage}`);
 		}
 	}
 
@@ -1181,7 +1191,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 	// A generator for the sake of `_migrate()`.
 	* #initializeStore(options: Partial<Options<T>>): Generator<unknown, void, undefined> {
-		if (options.migrations) {
+		if (options.migrations ?? options.initMigration) {
 			yield * this.#runMigrations(options);
 			this._validate(this.store);
 			return;
@@ -1198,11 +1208,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	}
 
 	* #runMigrations(options: Partial<Options<T>>): Generator<unknown, void, undefined> {
-		const {migrations, projectVersion} = options;
-		if (!migrations) {
-			return;
-		}
-
+		const {migrations, initMigration, projectVersion} = options;
 		if (!projectVersion) {
 			throw new Error('Please specify the `projectVersion` option.');
 		}
@@ -1221,10 +1227,20 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			// A store that does not exist yet has nothing to migrate, so it starts at the current project version instead of running every migration against the new defaults
 			if (this.#isNewStore) {
 				this._set(MIGRATION_KEY, projectVersion);
+
+				if (initMigration) {
+					// The getter returns a copy, so it serves as the backup
+					yield * this._runMigrationStep(this.store, function * () {
+						yield initMigration(this);
+					});
+				}
+
 				return;
 			}
 
-			yield * this._migrate(migrations, projectVersion, options.beforeEachMigration);
+			if (migrations) {
+				yield * this._migrate(migrations, projectVersion, options.beforeEachMigration);
+			}
 		} finally {
 			this.#isInMigration = false;
 		}
