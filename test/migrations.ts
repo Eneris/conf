@@ -458,6 +458,84 @@ describe('Migrations', () => {
 			assert.strictEqual(calls, 0);
 		});
 
+		it('initMigration - a schema-invalid file still throws without `clearInvalidConfig` when there are no `migrations`', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {count: 'not-a-number'});
+			let calls = 0;
+
+			assert.throws(() => {
+				new Conf({
+					cwd,
+					projectVersion: '1.0.0',
+					schema: {count: {type: 'number', default: 1}},
+					initMigration() {
+						calls++;
+					},
+				});
+			}, {message: 'Config schema violation: `count` must be number'});
+
+			assert.strictEqual(calls, 0);
+			// The file is left as it was
+			assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(cwd, 'config.json'), 'utf8')), {count: 'not-a-number'});
+		});
+
+		it('initMigration - what it wrote for a new store passes the schema on a later read', () => {
+			const cwd = createTempDirectory();
+			const schema = {count: {type: 'number', default: 1}} as const;
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				schema,
+				initMigration(store) {
+					store.set('count', 7);
+				},
+			});
+
+			assert.strictEqual(conf.get('count'), 7);
+
+			// Re-reads the file, which now holds the version and the value init wrote
+			conf.clearCache();
+			assert.strictEqual(conf.get('count'), 7);
+			assert.deepStrictEqual([...conf], [['count', 7]]);
+
+			const second = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				schema,
+				initMigration() {
+					// Not called, the file exists
+				},
+			});
+			assert.strictEqual(second.get('count'), 7);
+		});
+
+		it('initMigration - with `migrations` a versioned migration still sees the unvalidated file and `clearInvalidConfig` does not clear it', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {count: 'not-a-number'});
+			let seen: unknown;
+			let initCalls = 0;
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				clearInvalidConfig: true,
+				schema: {count: {type: 'number', default: 1}},
+				initMigration() {
+					initCalls++;
+				},
+				migrations: {
+					'1.0.0'(store) {
+						seen = store.get('count');
+						store.set('count', 5);
+					},
+				},
+			});
+
+			assert.strictEqual(seen, 'not-a-number');
+			assert.strictEqual(conf.get('count'), 5);
+			assert.strictEqual(initCalls, 0);
+		});
+
 		it('migrations - `clearInvalidConfig` still lets a migration repair a schema-invalid file', () => {
 			const cwd = createTempDirectory();
 			createExistingConfig(cwd, {count: 'not-a-number'});
@@ -2230,6 +2308,25 @@ describe('Migrations', () => {
 			await conf.load();
 			assert.strictEqual(conf.get('count'), 1);
 			assert.strictEqual(calls, 0);
+		});
+
+		it('async initMigration - a schema-invalid file still rejects `load()` without `clearInvalidConfig` when there are no `migrations`', async () => {
+			const {cwd, configPath} = createStoreFile({count: 'not-a-number'});
+			let calls = 0;
+
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				schema: {count: {type: 'number', default: 1}},
+				async initMigration() {
+					calls++;
+				},
+			});
+
+			await assert.rejects(conf.load(), {message: 'Config schema violation: `count` must be number'});
+			assert.strictEqual(calls, 0);
+			assert.deepStrictEqual(readStoreFile(configPath), {count: 'not-a-number'});
 		});
 
 		it('async initMigration - does not run for a config file that already exists', async () => {
