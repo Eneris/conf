@@ -19,6 +19,7 @@ import {
 	resetTrackedConfs,
 	nextProjectName,
 	createNullProtoObject,
+	createExistingConfig,
 	getMigrationVersion,
 } from './_utilities.js';
 
@@ -1134,6 +1135,7 @@ describe('Conf', () => {
 
 	it('schema - validation failure preserves internal properties', () => {
 		const cwd = createTempDirectory();
+		createExistingConfig(cwd);
 		const schema: Schema<{foo: string; bar: number}> = {
 			foo: {
 				type: 'string',

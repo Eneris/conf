@@ -81,6 +81,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 	#cache?: T;
 	#internalBackup?: Record<string, unknown>;
+	// Whether the last read found no config file. Such a store has no old data for the migrations.
+	#isNewStore = false;
 	#writePending = false;
 	#writeTimer?: NodeJS.Timeout;
 	#atomicChangeLock?: PromiseWithResolvers<void>;
@@ -787,8 +789,10 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 		try {
 			this._setCacheFromFile(fs.readFileSync(this.path).toString(), !this.#isInMigration);
+			this.#isNewStore = false;
 		} catch (error: unknown) {
 			if ((error as any)?.code === 'ENOENT') {
+				this.#isNewStore = true;
 				this._ensureDirectory();
 			} else if (!this._shouldClearInvalidConfig(error)) {
 				throw error;
@@ -807,8 +811,10 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			const dataString = encryption ? await encryption.decrypt(data) : data.toString();
 			// As in `_read()`, data that migrations still have to fix is not validated
 			this._setCacheFromFile(dataString, !migrations);
+			this.#isNewStore = false;
 		} catch (error: unknown) {
 			if ((error as any)?.code === 'ENOENT') {
+				this.#isNewStore = true;
 				await fs.promises.mkdir(path.dirname(this.path), {recursive: true});
 			} else if (!this._shouldClearInvalidConfig(error)) {
 				throw error;
@@ -1210,6 +1216,12 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			} catch {
 				// Through the setter, so the internal key the getter left out is kept
 				this.store = storeWithDefaults;
+			}
+
+			// A store that does not exist yet has nothing to migrate, so it starts at the current project version instead of running every migration against the new defaults
+			if (this.#isNewStore) {
+				this._set(MIGRATION_KEY, projectVersion);
+				return;
 			}
 
 			yield * this._migrate(migrations, projectVersion, options.beforeEachMigration);

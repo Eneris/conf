@@ -38,6 +38,13 @@ export type MigrationTestOptions = {
 };
 
 /**
+Creates the config file, so the store is treated as one that already exists. A store that does not exist yet skips its migrations.
+*/
+export const createExistingConfig = (cwd: string, data: Record<string, unknown> = {}, fileName = 'config.json'): void => {
+	fs.writeFileSync(path.join(cwd, fileName), JSON.stringify(data, null, '\t'));
+};
+
+/**
 Creates a temporary Conf instance with migrations for testing.
 */
 export function createMigrationTest(options: MigrationTestOptions): {
@@ -56,11 +63,14 @@ export function createMigrationTest(options: MigrationTestOptions): {
 	const fileName = `${options.configName ?? 'config'}${extensionSuffix}`;
 	const configPath = path.join(cwd, fileName);
 
-	// Write initial data if provided
 	if (options.initialData) {
-		fs.writeFileSync(configPath, JSON.stringify(options.initialData, null, '\t'));
-		fs.statSync(configPath);
+		createExistingConfig(cwd, options.initialData, fileName);
+	} else if (!fs.existsSync(configPath)) {
+		// A migration test is always about a store that already exists, and a store that does not exist yet skips its migrations. A file the test already wrote is left alone.
+		createExistingConfig(cwd, {}, fileName);
 	}
+
+	fs.statSync(configPath);
 
 	const confOptions: Record<string, unknown> = {
 		cwd,
