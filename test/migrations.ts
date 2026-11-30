@@ -3,6 +3,7 @@ import process from 'node:process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {Buffer} from 'node:buffer';
+import {setTimeout as delay} from 'node:timers/promises';
 import {describe, it} from 'node:test';
 import assert from 'node:assert/strict';
 import Conf from '../source/index.js';
@@ -16,6 +17,7 @@ import {
 	invalidDataScenarios,
 	createTempDirectory,
 	getMigrationVersion,
+	until,
 } from './_utilities.js';
 
 describe('Migrations', () => {
@@ -828,6 +830,482 @@ describe('Migrations', () => {
 			assert.ok(!conf2.get('step2')); // Wasn't run initially
 			assert.ok(conf2.get('step3'));
 			assertions.migrationStatePreserved(conf2, '2.0.0');
+		});
+	});
+
+	// The timeout turns a promise that never settles into a failure
+	describe('Async mode', {timeout: 30_000}, () => {
+		const createStoreFile = (data: Record<string, unknown>): {cwd: string; configPath: string} => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			fs.writeFileSync(configPath, JSON.stringify(data, null, '\t'));
+			return {cwd, configPath};
+		};
+
+		const readStoreFile = (configPath: string): unknown => JSON.parse(fs.readFileSync(configPath, 'utf8'));
+
+		it('async migrations - awaits every hook and migration in version order', async () => {
+			const log: string[] = [];
+			const cwd = createTempDirectory();
+			const createConf = () => new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '2.0.0',
+				async beforeEachMigration(_store, context) {
+					log.push(`hook ${context.toVersion} start`);
+					await delay(5);
+					log.push(`hook ${context.toVersion} end`);
+				},
+				migrations: {
+					async '1.0.0'(store) {
+						log.push('1.0.0 start');
+						await delay(10);
+						store.set('first', true);
+						log.push('1.0.0 end');
+					},
+					'2.0.0'(store) {
+						// Sees what the awaited migration before it has staged
+						log.push(`2.0.0 first=${String(store.get('first'))}`);
+						store.set('second', true);
+					},
+				},
+			});
+
+			const conf = createConf();
+			await conf.load();
+			assert.deepStrictEqual(log, [
+				'hook 1.0.0 start',
+				'hook 1.0.0 end',
+				'1.0.0 start',
+				'1.0.0 end',
+				'hook 2.0.0 start',
+				'hook 2.0.0 end',
+				'2.0.0 first=true',
+			]);
+			assert.strictEqual(conf.get('first'), true);
+			assert.strictEqual(conf.get('second'), true);
+			assert.strictEqual(getMigrationVersion(conf), '2.0.0');
+
+			await conf.flush();
+			assert.deepStrictEqual(readStoreFile(conf.path), {
+				first: true,
+				second: true,
+				__internal__: {migrations: {version: '2.0.0'}},
+			});
+
+			// Nothing runs again for the same version
+			log.length = 0;
+			const reopened = createConf();
+			await reopened.load();
+			await reopened.flush();
+			assert.deepStrictEqual(log, []);
+			assert.strictEqual(reopened.get('second'), true);
+		});
+
+		it('async migrations - an open migration is invisible to other callers and to the disk', async () => {
+			const original = {legacy: 'value'};
+			const {cwd, configPath} = createStoreFile(original);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+
+			// A subclass that forces a write on `clear()`
+			class ForcedWriteStore extends Conf {
+				override clear(): void {
+					super.clear();
+					this.writeToDisk();
+				}
+			}
+
+			const conf = new ForcedWriteStore({
+				cwd,
+				mode: 'async',
+				writeTimeout: 10,
+				projectVersion: '1.0.0',
+				migrations: {
+					async '1.0.0'(store) {
+						store.clear();
+						store.set('draft', true);
+						store.writeToDisk();
+						entered.resolve();
+						await release.promise;
+						// The migration still has its staged data after the `await`
+						assert.strictEqual(store.get('draft'), true);
+						assert.strictEqual(store.has('legacy'), false);
+						store.set('migrated', true);
+					},
+				},
+			});
+
+			let changeEvents = 0;
+			conf.events.addEventListener('change', () => {
+				changeEvents++;
+			});
+
+			const loading = conf.load();
+			await entered.promise;
+
+			// Another caller that holds the same instance
+			assert.throws(() => conf.get('draft'), {message: /not loaded/});
+			assert.throws(() => conf.store, {message: /not loaded/});
+			assert.throws(() => {
+				conf.set('other', true);
+			}, {message: /not loaded/});
+			assert.throws(() => {
+				conf.clear();
+			}, {message: /not loaded/});
+
+			// A forced write and a flush from outside, as on shutdown
+			conf.writeToDisk();
+			let isFlushed = false;
+			const flushing = (async () => {
+				await conf.flush();
+				isFlushed = true;
+			})();
+
+			// Longer than `writeTimeout`: no timer writes the draft either
+			await delay(50);
+			assert.strictEqual(isFlushed, false);
+			assert.strictEqual(changeEvents, 0);
+			assert.deepStrictEqual(readStoreFile(configPath), original);
+
+			release.resolve();
+			await loading;
+			assert.strictEqual(conf.get('draft'), true);
+			assert.strictEqual(conf.get('migrated'), true);
+			assert.strictEqual(conf.has('legacy'), false);
+
+			await flushing;
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readStoreFile(configPath), {
+				draft: true,
+				migrated: true,
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+		});
+
+		it('async migrations - the staged changes are written as soon as the load finishes', async () => {
+			const {cwd, configPath} = createStoreFile({legacy: true});
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				writeTimeout: 60_000,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						store.set('first', true);
+						store.set('second', true);
+					},
+				},
+			});
+
+			await conf.load();
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			// Without a flush: the write starts on its own and does not wait for `writeTimeout`
+			await until(() => !conf.hasUnwrittenChanges);
+			assert.deepStrictEqual(readStoreFile(configPath), {
+				legacy: true,
+				first: true,
+				second: true,
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+
+			// Stops the `writeTimeout` timer
+			conf.writeToDisk();
+		});
+
+		it('async migrations - another loaded store works normally inside a migration', async () => {
+			const original = {history: ['a', 'b']};
+			const {cwd, configPath} = createStoreFile(original);
+			const destination = new Conf({cwd: createTempDirectory(), mode: 'async'});
+			await destination.load();
+
+			let diskInsideMigration: unknown;
+			const source = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					async '1.0.0'(store) {
+						destination.set('history', store.get('history'));
+						await destination.flush();
+						assert.strictEqual(destination.hasUnwrittenChanges, false);
+						store.delete('history');
+
+						diskInsideMigration = {
+							destination: readStoreFile(destination.path),
+							source: readStoreFile(configPath),
+						};
+					},
+				},
+			});
+
+			await source.load();
+			// The destination was on disk while the source file was still untouched
+			assert.deepStrictEqual(diskInsideMigration, {
+				destination: {history: ['a', 'b']},
+				source: original,
+			});
+
+			await source.flush();
+			assert.deepStrictEqual(readStoreFile(configPath), {
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+		});
+
+		it('async migrations - a failed migration keeps only the migrations before it', async () => {
+			const {cwd, configPath} = createStoreFile({count: 0});
+			const ran: string[] = [];
+			const createConf = (shouldFail: boolean) => new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '2.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						ran.push('1.0.0');
+						store.set('count', 1);
+					},
+					async '2.0.0'(store) {
+						ran.push('2.0.0');
+						store.set('count', 2);
+						store.set('partial', true);
+						await delay(5);
+
+						if (shouldFail) {
+							throw new Error('second migration failed');
+						}
+					},
+				},
+			});
+
+			const conf = createConf(true);
+			await assert.rejects(conf.load(), {
+				message: /Something went wrong during the migration!.*second migration failed/,
+			});
+			assert.throws(() => conf.get('count'), {message: /not loaded/});
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+			// The disk has the first migration and its version, and nothing of the failed one
+			assert.deepStrictEqual(readStoreFile(configPath), {
+				count: 1,
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+
+			// Reopen: only the failed migration runs again
+			ran.length = 0;
+			const reopened = createConf(false);
+			await reopened.load();
+			await reopened.flush();
+			assert.deepStrictEqual(ran, ['2.0.0']);
+			assert.deepStrictEqual(readStoreFile(configPath), {
+				count: 2,
+				partial: true,
+				__internal__: {migrations: {version: '2.0.0'}},
+			});
+		});
+
+		it('async migrations - a failed first migration leaves the data on disk as it was', async () => {
+			const original = {stable: 'data'};
+			const failures: Record<string, (store: Conf) => void | Promise<void>> = {
+				'throws'(store) {
+					store.set('partial', true);
+					throw new Error('migration failed');
+				},
+				async 'rejects'(store) {
+					store.set('partial', true);
+					await delay(5);
+					throw new Error('migration failed');
+				},
+				async 'failing hook'() {
+					// The hook below fails before this runs
+				},
+			};
+
+			for (const [name, migration] of Object.entries(failures)) {
+				const {cwd, configPath} = createStoreFile(original);
+				const conf = new Conf({
+					cwd,
+					mode: 'async',
+					projectVersion: '1.0.0',
+					async beforeEachMigration() {
+						if (name === 'failing hook') {
+							throw new Error('migration failed');
+						}
+					},
+					migrations: {'1.0.0': migration},
+				});
+
+				// eslint-disable-next-line no-await-in-loop
+				await assert.rejects(conf.load(), {message: /migration failed/}, name);
+				assert.deepStrictEqual(readStoreFile(configPath), original, name);
+			}
+		});
+
+		it('async migrations - `flush()` of the migrating store fails the migration instead of waiting forever', async () => {
+			const original = {stable: 'data'};
+			const {cwd, configPath} = createStoreFile(original);
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					async '1.0.0'(store) {
+						store.set('partial', true);
+						await store.flush();
+					},
+				},
+			});
+
+			await assert.rejects(conf.load(), {message: /`flush\(\)` cannot be used inside the store's own `load\(\)`/});
+			assert.deepStrictEqual(readStoreFile(configPath), original);
+		});
+
+		it('async migrations - `load()` of the migrating store inside a migration or hook does not wait forever', async () => {
+			const {cwd, configPath} = createStoreFile({stable: 'data'});
+			let valueSeenByHook: unknown;
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				async beforeEachMigration(store) {
+					await store.load();
+					valueSeenByHook = store.get('stable');
+				},
+				migrations: {
+					async '1.0.0'(store) {
+						await store.load();
+						store.set('migrated', true);
+					},
+				},
+			});
+
+			// An unreferenced timer ends the wait early without keeping the process alive, so a load that never settles fails fast
+			const outcome = await Promise.race([
+				(async () => {
+					await conf.load();
+					return 'settled';
+				})(),
+				delay(2000, 'never settled', {ref: false}),
+			]);
+			assert.strictEqual(outcome, 'settled');
+			assert.strictEqual(valueSeenByHook, 'data');
+			assert.strictEqual(conf.get('migrated'), true);
+
+			await conf.flush();
+			assert.deepStrictEqual(readStoreFile(configPath), {
+				stable: 'data',
+				migrated: true,
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+		});
+
+		it('async migrations - `load()` from outside still waits for the whole load while the migration calls its own `load()`', async () => {
+			const {cwd} = createStoreFile({stable: 'data'});
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					async '1.0.0'(store) {
+						await store.load();
+						entered.resolve();
+						await release.promise;
+						store.set('migrated', true);
+					},
+				},
+			});
+
+			const loading = conf.load();
+			await entered.promise;
+
+			let isOutsideLoadSettled = false;
+			const outsideLoad = (async () => {
+				await conf.load();
+				isOutsideLoadSettled = true;
+			})();
+
+			// The migration is still open: the outside caller must not be let through
+			await delay(50);
+			assert.strictEqual(isOutsideLoadSettled, false);
+			assert.throws(() => conf.get('stable'), {message: /not loaded/});
+
+			release.resolve();
+			await loading;
+			await outsideLoad;
+			assert.strictEqual(isOutsideLoadSettled, true);
+			assert.strictEqual(conf.get('migrated'), true);
+		});
+
+		it('async migrations - a migration that calls its own `load()` and then fails still rejects the load and leaves the store unusable', async () => {
+			const {cwd, configPath} = createStoreFile({stable: 'data'});
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					async '1.0.0'(store) {
+						await store.load();
+						store.set('partial', true);
+						throw new Error('migration failed after load');
+					},
+				},
+			});
+
+			await assert.rejects(conf.load(), {
+				message: /Something went wrong during the migration!.*migration failed after load/,
+			});
+			assert.throws(() => conf.get('stable'), {message: /not loaded/});
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readStoreFile(configPath), {stable: 'data'});
+		});
+
+		it('async migrations - the schema is checked after the migrations', async () => {
+			const schema = {port: {type: 'number'}};
+			const fixed = createStoreFile({port: '8080'});
+			const conf = new Conf({
+				cwd: fixed.cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				schema,
+				migrations: {
+					async '1.0.0'(store) {
+						await delay(1);
+						store.set('port', Number(store.get('port')));
+					},
+				},
+			});
+			await conf.load();
+			assert.strictEqual(conf.get('port'), 8080);
+			await conf.flush();
+
+			const unfixed = createStoreFile({port: '8080'});
+			const invalid = new Conf({
+				cwd: unfixed.cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				schema,
+				migrations: {
+					async '1.0.0'(store) {
+						store.set('migrated', true);
+					},
+				},
+			});
+			await assert.rejects(invalid.load(), {message: /Config schema violation/});
+			assert.throws(() => invalid.get('port'), {message: /not loaded/});
+		});
+
+		it('async migrations - `projectVersion` is required', async () => {
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				mode: 'async',
+				migrations: {
+					'1.0.0'() {},
+				},
+			});
+
+			await assert.rejects(conf.load(), {message: 'Please specify the `projectVersion` option.'});
 		});
 	});
 });

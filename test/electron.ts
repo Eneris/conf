@@ -11,9 +11,10 @@ import {
 const fixture = '🦄';
 
 // Helper to create encryption config for safeStorage
+// The encryption hooks are async only, so the sync safeStorage calls are wrapped in promises
 const createSafeStorageEncryption = () => ({
-	encrypt: (data: string) => safeStorage.encryptString(data),
-	decrypt: (data: Uint8Array) => safeStorage.decryptString(Buffer.from(data)),
+	encrypt: async (data: string) => safeStorage.encryptString(data),
+	decrypt: async (data: Buffer) => safeStorage.decryptString(data),
 });
 
 // Exported test functions for isolated runs
@@ -40,10 +41,12 @@ export async function test2EncryptDecrypt() {
 		encryption: createSafeStorageEncryption(),
 	}));
 
+	await conf.load();
 	assert.strictEqual(conf.get('foo'), undefined);
 	conf.set('foo', fixture);
 	assert.strictEqual(conf.get('foo'), fixture);
 
+	await conf.flush();
 	resetTrackedConfs();
 	runRegisteredCleanups();
 }
@@ -59,14 +62,17 @@ export async function test3Persistence() {
 		encryption,
 	}));
 
+	await conf1.load();
 	conf1.set('persistent', 'value123');
 	conf1.set('number', 42);
+	await conf1.flush();
 
 	const conf2 = trackConf(new Conf({
 		cwd,
 		encryption,
 	}));
 
+	await conf2.load();
 	assert.strictEqual(conf2.get('persistent'), 'value123');
 	assert.strictEqual(conf2.get('number'), 42);
 
@@ -93,6 +99,7 @@ export async function test4SchemaValidation() {
 		encryption: createSafeStorageEncryption(),
 	});
 
+	await conf.load();
 	assert.strictEqual(conf.get('enabled'), false);
 
 	conf.set('enabled', true);
@@ -101,5 +108,6 @@ export async function test4SchemaValidation() {
 	assert.strictEqual(conf.get('enabled'), true);
 	assert.strictEqual(conf.get('name'), 'test-app');
 
+	await conf.flush();
 	runRegisteredCleanups();
 }

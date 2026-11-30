@@ -1,6 +1,7 @@
 import process from 'node:process';
 import fs from 'node:fs';
 import path from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import {temporaryDirectory} from 'tempy';
 import {deleteSync} from 'del';
 import Conf from '../source/index.js';
@@ -138,6 +139,22 @@ export const resetTrackedConfs = (): void => {
 
 export const createNullProtoObject = <T extends Record<string, unknown>>(obj: T): T =>
 	Object.assign(Object.create(null), obj) as T;
+
+/**
+Waits until the condition holds, for a background write for example.
+*/
+export const until = async (condition: () => boolean): Promise<void> => {
+	const deadline = Date.now() + 5000;
+
+	while (!condition()) {
+		if (Date.now() > deadline) {
+			throw new Error('Timed out waiting for a condition');
+		}
+
+		// eslint-disable-next-line no-await-in-loop
+		await delay(1);
+	}
+};
 
 /**
 Creates a test that tracks migration execution order.

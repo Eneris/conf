@@ -126,6 +126,8 @@ export type Options<T extends Record<string, unknown>> = {
 
 	Note: The version the migrations use refers to the __project version__ by default. If you want to change this behavior, specify the `projectVersion` option.
 
+	In async `mode`, a handler can be async. `.load()` awaits each handler before it runs the next one, and nothing a handler changes is written or visible outside the handlers until every handler has finished. In sync `mode`, a returned promise is not awaited.
+
 	@example
 	```
 	import Conf from 'conf';
@@ -157,6 +159,8 @@ export type Options<T extends Record<string, unknown>> = {
 	The given callback function will be called before each migration step.
 
 	This can be useful for logging purposes, preparing migration data, etc.
+
+	In async `mode`, the callback can be async and is awaited.
 	*/
 	beforeEachMigration?: BeforeEachMigrationCallback<T>;
 
@@ -173,9 +177,26 @@ export type Options<T extends Record<string, unknown>> = {
 	*/
 	cwd?: string;
 
+	/**
+	How the store reads and writes its file.
+
+	- `'sync'`: The constructor reads the file and every write is synchronous.
+	- `'async'`: The constructor does no file I/O. You must await `.load()` before you use the store. After that, reads and changes stay synchronous in memory, and the file is written in the background, one write at a time. Await `.flush()` to wait for the writes. The `watch` option and `.clearCache()` are not supported.
+
+	The `encryption` option always turns on `'async'`, even when you set `mode: 'sync'`.
+
+	@default 'sync'
+	*/
+	readonly mode?: 'sync' | 'async';
+
+	/**
+	Functions that encrypt the serialized config before it is written and decrypt it after it is read. Both are async.
+
+	Setting this option turns on async `mode`.
+	*/
 	encryption?: {
-		encrypt: (data: string) => Buffer;
-		decrypt: (data: Buffer) => string;
+		encrypt: (data: string) => Promise<Buffer>;
+		decrypt: (data: Buffer) => Promise<string>;
 	};
 
 	/**
@@ -269,6 +290,8 @@ export type Options<T extends Record<string, unknown>> = {
 	/**
 	Watch for any changes in the config file and call the callback for `onDidChange` or `onDidAnyChange` if set. This is useful if there are multiple processes changing the same config file.
 
+	Not supported in async `mode`: the constructor throws.
+
 	@default false
 	*/
 	readonly watch?: boolean;
@@ -290,7 +313,7 @@ export type Options<T extends Record<string, unknown>> = {
 
 };
 
-export type Migrations<T extends Record<string, unknown>> = Record<string, (store: Conf<T>) => void>;
+export type Migrations<T extends Record<string, unknown>> = Record<string, (store: Conf<T>) => void | Promise<void>>;
 
 export type BeforeEachMigrationContext = {
 	fromVersion: string;
@@ -298,7 +321,7 @@ export type BeforeEachMigrationContext = {
 	finalVersion: string;
 	versions: string[];
 };
-export type BeforeEachMigrationCallback<T extends Record<string, unknown>> = (store: Conf<T>, context: BeforeEachMigrationContext) => void;
+export type BeforeEachMigrationCallback<T extends Record<string, unknown>> = (store: Conf<T>, context: BeforeEachMigrationContext) => void | Promise<void>;
 
 export type Schema<T> = {[Property in keyof T]: ValueSchema};
 export type ValueSchema = TypedJSONSchema;

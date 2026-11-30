@@ -228,3 +228,57 @@ new Conf({
 	},
 });
 // --
+
+// -- Async mode --
+const asyncConf = new Conf<UnicornFoo>({
+	projectName: typeTestProjectName,
+	cwd: temporaryDirectory(),
+	mode: 'async',
+	encryption: {
+		encrypt: async data => Buffer.from(data),
+		decrypt: async data => data.toString(),
+	},
+	projectVersion: '1.0.0',
+	async beforeEachMigration(store, context) {
+		expectTypeOf(store).toEqualTypeOf<Conf<UnicornFoo>>();
+		expectTypeOf(context.toVersion).toEqualTypeOf<string>();
+	},
+	migrations: {
+		async '1.0.0'(store) {
+			store.set('hello', 1);
+		},
+		'1.0.1'(store) {
+			store.set('hello', 2);
+		},
+	},
+});
+
+expectTypeOf(asyncConf.load()).toEqualTypeOf<Promise<void>>();
+expectTypeOf(asyncConf.flush()).toEqualTypeOf<Promise<void>>();
+expectTypeOf(asyncConf.writeToDisk()).toEqualTypeOf<void>();
+expectTypeOf(asyncConf.hasUnwrittenChanges).toEqualTypeOf<boolean>();
+
+// @ts-expect-error - `hasUnwrittenChanges` is read-only
+asyncConf.hasUnwrittenChanges = false;
+
+new Conf<UnicornFoo>({
+	projectName: typeTestProjectName,
+	mode: 'sync',
+});
+
+new Conf<UnicornFoo>({
+	projectName: typeTestProjectName,
+	// @ts-expect-error - There is no such mode
+	mode: 'lazy',
+});
+
+new Conf<UnicornFoo>({
+	projectName: typeTestProjectName,
+	encryption: {
+		// @ts-expect-error - The encryption hooks are async only
+		encrypt: (data: string) => Buffer.from(data),
+		// @ts-expect-error - The encryption hooks are async only
+		decrypt: (data: Buffer) => data.toString(),
+	},
+});
+// --

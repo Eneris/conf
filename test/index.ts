@@ -1296,4 +1296,51 @@ describe('Conf', () => {
 		configWithoutDotNotation.delete('foo.bar.baz');
 		assert.deepStrictEqual(configWithoutDotNotation.get('foo.bar.zoo'), {awesome: 'redpanda'});
 	});
+
+	it('sync mode - `flush()` writes a waiting change before it returns', async () => {
+		const conf = new Conf({cwd: createTempDirectory(), writeTimeout: 60_000});
+		// Nothing to load: the constructor did it
+		await conf.load();
+
+		conf.set('count', 1);
+		assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+		// Waits for `writeTimeout`
+		conf.set('count', 2);
+		assert.strictEqual(conf.hasUnwrittenChanges, true);
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {count: 1});
+
+		const flushing = conf.flush();
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {count: 2});
+		assert.strictEqual(conf.hasUnwrittenChanges, false);
+		await flushing;
+	});
+
+	it('sync mode - `flush()` resolves when the write fails, keeps the change, and writes it on the next call', async t => {
+		const conf = new Conf({cwd: createTempDirectory(), writeTimeout: 60_000});
+		conf.set('secret', 'first-value');
+		// Waits for `writeTimeout`
+		conf.set('secret', 'second-value');
+		assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+		const logged = t.mock.method(console, 'error', () => {});
+		const failingWrite = t.mock.method(fs, 'mkdirSync', () => {
+			throw new Error('disk is full');
+		});
+
+		await assert.doesNotReject(conf.flush());
+		assert.strictEqual(conf.hasUnwrittenChanges, true);
+		assert.strictEqual(logged.mock.callCount(), 1);
+		const loggedText = logged.mock.calls[0]!.arguments.join(' ');
+		assert.ok(loggedText.includes(conf.path));
+		assert.ok(!loggedText.includes('first-value'));
+		assert.ok(!loggedText.includes('second-value'));
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {secret: 'first-value'});
+
+		failingWrite.mock.restore();
+		await conf.flush();
+		assert.strictEqual(conf.hasUnwrittenChanges, false);
+		assert.strictEqual(logged.mock.callCount(), 1);
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {secret: 'second-value'});
+	});
 });

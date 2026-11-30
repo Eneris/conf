@@ -1,12 +1,13 @@
-/* eslint-disable @typescript-eslint/naming-convention */
+/* eslint-disable no-new, @typescript-eslint/naming-convention, @typescript-eslint/no-empty-function */
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import {describe, it} from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout} from 'node:timers/promises';
+import {inspect} from 'node:util';
 import {pEvent} from 'p-event';
-import Conf from '../source/index.js';
+import Conf, {type Schema} from '../source/index.js';
 import {
 	createMigrationTest,
 	invalidDataScenarios,
@@ -14,6 +15,8 @@ import {
 	createTempDirectory,
 	trackConf,
 	getMigrationVersion,
+	createNullProtoObject,
+	until,
 } from './_utilities.js';
 
 describe('Advanced Features', () => {
@@ -157,13 +160,11 @@ describe('Advanced Features', () => {
 		assert.strictEqual(conf1.path, conf2.path);
 		conf1.onDidChange('foo', checkFoo);
 
-		const changePromise = pEvent(conf1.events, 'change', {timeout: 3000});
-
 		await setTimeout(50);
 		conf2.set('foo', '🐴');
 
-		await changePromise;
-		assert.strictEqual(checks, 1);
+		// Not the first `change` event: the watcher also reports conf1's own write about 100 ms later, with the old value
+		await until(() => checks === 1);
 
 		conf1._closeWatcher();
 		conf2._closeWatcher();
@@ -327,5 +328,617 @@ describe('Advanced Features', () => {
 		unsubscribe();
 		assert.strictEqual(changeCalled, 2);
 		assert.strictEqual(config.get('count'), 10);
+	});
+
+	// The timeout turns a promise that never settles into a failure
+	describe('async mode', {timeout: 30_000}, () => {
+		// A reversible stand-in for real encryption, so that plaintext on disk can be told apart
+		const encode = (data: string): Buffer => Buffer.from(Buffer.from(data).toString('base64'));
+		const decode = (data: Buffer): string => Buffer.from(data.toString(), 'base64').toString();
+		const encryption = {
+			encrypt: async (data: string) => encode(data),
+			decrypt: async (data: Buffer) => decode(data),
+		};
+
+		const readEncodedFile = (filePath: string): unknown => JSON.parse(decode(fs.readFileSync(filePath)));
+		const readPlainFile = (filePath: string): unknown => JSON.parse(fs.readFileSync(filePath, 'utf8'));
+
+		// Encryption whose every call stays pending until the test releases or fails it
+		const createHeldEncryption = () => {
+			const calls: Array<{data: string; release: () => void; fail: (error: Error) => void}> = [];
+			let isHolding = true;
+
+			return {
+				calls,
+				releaseAll() {
+					isHolding = false;
+
+					for (const call of calls) {
+						call.release();
+					}
+				},
+				encryption: {
+					async encrypt(data: string): Promise<Buffer> {
+						const {promise, resolve, reject} = Promise.withResolvers<Buffer>();
+						const call = {
+							data,
+							release() {
+								resolve(encode(data));
+							},
+							fail: reject,
+						};
+						calls.push(call);
+
+						if (!isHolding) {
+							call.release();
+						}
+
+						return promise;
+					},
+					decrypt: encryption.decrypt,
+				},
+			};
+		};
+
+		it('the constructor does no file I/O', async () => {
+			const cwd = path.join(createTempDirectory(), 'missing');
+			const conf = new Conf({cwd, mode: 'async'});
+			assert.strictEqual(fs.existsSync(cwd), false);
+
+			// `load()` creates the directory, as the sync constructor does, and no file without a change
+			await conf.load();
+			assert.strictEqual(fs.existsSync(cwd), true);
+			assert.strictEqual(fs.existsSync(conf.path), false);
+
+			// A file that sync mode refuses in the constructor
+			const corruptCwd = createTempDirectory();
+			fs.writeFileSync(path.join(corruptCwd, 'config.json'), '🦄');
+			assert.throws(() => {
+				new Conf({cwd: corruptCwd});
+			}, {name: 'SyntaxError'});
+			const corrupt = new Conf({cwd: corruptCwd, mode: 'async'});
+			await assert.rejects(corrupt.load(), {name: 'SyntaxError'});
+		});
+
+		it('does no synchronous file I/O', async t => {
+			const cwd = createTempDirectory();
+			const syncCalls = (['readFileSync', 'writeFileSync', 'mkdirSync', 'existsSync'] as const)
+				.map(name => t.mock.method(fs, name));
+			const callsBelow = (directory: string) => syncCalls
+				.flatMap(syncCall => syncCall.mock.calls)
+				.filter(call => String(call.arguments[0]).startsWith(directory));
+
+			const asyncCwd = path.join(cwd, 'async');
+			const conf = new Conf({cwd: asyncCwd, mode: 'async', defaults: {foo: 'bar'}});
+			await conf.load();
+			conf.set('baz', 1);
+			await conf.flush();
+			assert.strictEqual(callsBelow(asyncCwd).length, 0);
+
+			// The same in sync mode, to show that the spies see the store's calls
+			const syncCwd = path.join(cwd, 'sync');
+			new Conf({cwd: syncCwd, defaults: {foo: 'bar'}});
+			assert.ok(callsBelow(syncCwd).length > 0);
+
+			t.mock.restoreAll();
+			assert.deepStrictEqual(readPlainFile(conf.path), {foo: 'bar', baz: 1});
+		});
+
+		it('refuses every access until `load()` has finished', async () => {
+			const cwd = createTempDirectory();
+			fs.writeFileSync(path.join(cwd, 'config.json'), encode(JSON.stringify({foo: 'bar', list: []})));
+
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const conf = new Conf<Record<string, unknown>>({
+				cwd,
+				defaults: {foo: 'default'},
+				encryption: {
+					encrypt: encryption.encrypt,
+					async decrypt(data) {
+						entered.resolve();
+						await release.promise;
+						return decode(data);
+					},
+				},
+			});
+
+			const accesses: Array<() => unknown> = [
+				() => conf.get('foo'),
+				() => conf.has('foo'),
+				() => conf.store,
+				() => conf.size,
+				() => [...conf],
+				() => {
+					conf.set('foo', 'baz');
+				},
+				() => {
+					conf.store = {foo: 'baz'};
+				},
+				() => {
+					conf.delete('foo');
+				},
+				() => {
+					conf.clear();
+				},
+				() => {
+					conf.reset('foo');
+				},
+				() => {
+					conf.merge('foo', {a: 1});
+				},
+				() => {
+					conf.mutate('foo', (value: unknown) => value);
+				},
+				() => {
+					conf.appendToArray('list', 1);
+				},
+				() => conf.onDidChange('foo', () => {}),
+				() => conf.onDidAnyChange(() => {}),
+			];
+			const assertAllRefused = (): void => {
+				for (const access of accesses) {
+					assert.throws(access, {message: /not loaded/});
+				}
+			};
+
+			assertAllRefused();
+
+			// Still refused while the load is in progress
+			const loading = conf.load();
+			await entered.promise;
+			assertAllRefused();
+
+			release.resolve();
+			await loading;
+			assert.strictEqual(conf.get('foo'), 'bar');
+			await conf.flush();
+		});
+
+		it('concurrent `load()` calls share one load', async () => {
+			const cwd = createTempDirectory();
+			fs.writeFileSync(path.join(cwd, 'config.json'), encode(JSON.stringify({foo: 'bar'})));
+
+			let reads = 0;
+			const conf = new Conf({
+				cwd,
+				encryption: {
+					encrypt: encryption.encrypt,
+					async decrypt(data) {
+						reads++;
+						return decode(data);
+					},
+				},
+			});
+
+			await Promise.all([conf.load(), conf.load()]);
+			await conf.load();
+			assert.strictEqual(reads, 1);
+			assert.strictEqual(conf.get('foo'), 'bar');
+		});
+
+		it('after `load()`, the data is in memory at once and written in the background', async () => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			fs.writeFileSync(configPath, encode(JSON.stringify({foo: 'bar'})));
+
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd, encryption: held.encryption, defaults: {unicorn: true}});
+			await conf.load();
+			assert.deepStrictEqual(conf.store, createNullProtoObject({unicorn: true, foo: 'bar'}));
+
+			conf.set('foo', 'baz');
+			assert.strictEqual(conf.get('foo'), 'baz');
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+			// The write is held: the disk still has the old data
+			assert.deepStrictEqual(readEncodedFile(configPath), {foo: 'bar'});
+
+			held.releaseAll();
+			await conf.flush();
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readEncodedFile(configPath), {unicorn: true, foo: 'baz'});
+		});
+
+		it('an older write never lands on top of a newer one', async () => {
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption});
+			await conf.load();
+			assert.strictEqual(held.calls.length, 0);
+
+			conf.set('value', 'A');
+			conf.set('value', 'B');
+			conf.set('value', 'C');
+			// One write at a time: B and C wait behind A
+			assert.strictEqual(held.calls.length, 1);
+			assert.deepStrictEqual(JSON.parse(held.calls[0]!.data), {value: 'A'});
+
+			held.calls[0]!.release();
+			await until(() => held.calls.length === 2);
+			// A is on disk before the next write starts, and that write carries the latest data
+			assert.deepStrictEqual(readEncodedFile(conf.path), {value: 'A'});
+			assert.deepStrictEqual(JSON.parse(held.calls[1]!.data), {value: 'C'});
+
+			held.calls[1]!.release();
+			await conf.flush();
+			assert.strictEqual(held.calls.length, 2);
+			assert.deepStrictEqual(readEncodedFile(conf.path), {value: 'C'});
+		});
+
+		it('stays dirty when the latest write fails, and a later `flush()` retries it', async t => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption});
+			await conf.load();
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+			conf.set('secret', 'first-value');
+			conf.set('secret', 'second-value');
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			// The older write succeeds: still dirty, because of the newer change
+			held.calls[0]!.release();
+			await until(() => held.calls.length === 2);
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			// The latest write fails: logged without the data, still dirty, the disk keeps the older data
+			held.calls[1]!.fail(new Error('encryption failed'));
+			await until(() => logged.mock.callCount() === 1);
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+			assert.deepStrictEqual(readEncodedFile(conf.path), {secret: 'first-value'});
+			const loggedText = inspect(logged.mock.calls[0]!.arguments);
+			assert.ok(loggedText.includes(conf.path));
+			assert.ok(loggedText.includes('encryption failed'));
+			assert.ok(!loggedText.includes('first-value'));
+			assert.ok(!loggedText.includes('second-value'));
+
+			// `flush()` retries once. When that fails too, it resolves and leaves the store dirty.
+			const flushing = conf.flush();
+			await until(() => held.calls.length === 3);
+			held.calls[2]!.fail(new Error('encryption failed again'));
+			await flushing;
+			assert.strictEqual(held.calls.length, 3);
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+			assert.strictEqual(logged.mock.callCount(), 2);
+
+			// The next retry succeeds
+			held.releaseAll();
+			await conf.flush();
+			assert.strictEqual(held.calls.length, 4);
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readEncodedFile(conf.path), {secret: 'second-value'});
+		});
+
+		it('`flush()` also waits for a change made while it waits', async () => {
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('value', 'A');
+			const flushing = conf.flush();
+			// Made while A is being written, so this one waits for `writeTimeout`
+			conf.set('value', 'B');
+
+			held.releaseAll();
+			await flushing;
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readEncodedFile(conf.path), {value: 'B'});
+		});
+
+		it('a failed write of the loaded data does not fail `load()`', async t => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, defaults: {foo: 'bar'}});
+
+			// The defaults have to be written, and that write fails
+			await conf.load();
+			assert.strictEqual(held.calls.length, 1);
+			held.calls[0]!.fail(new Error('encryption failed'));
+			await until(() => logged.mock.callCount() === 1);
+
+			assert.strictEqual(conf.get('foo'), 'bar');
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+			assert.strictEqual(fs.existsSync(conf.path), false);
+
+			held.releaseAll();
+			await conf.flush();
+			assert.deepStrictEqual(readEncodedFile(conf.path), {foo: 'bar'});
+		});
+
+		it('a clean `flush()` writes nothing', async () => {
+			const cwd = createTempDirectory();
+			let writes = 0;
+			const countingEncryption = {
+				async encrypt(data: string) {
+					writes++;
+					return encode(data);
+				},
+				decrypt: encryption.decrypt,
+			};
+
+			const conf = new Conf({cwd, encryption: countingEncryption});
+			await conf.load();
+			await conf.flush();
+			assert.strictEqual(writes, 0);
+			assert.strictEqual(fs.existsSync(conf.path), false);
+
+			conf.set('foo', 'bar');
+			await conf.flush();
+			assert.strictEqual(writes, 1);
+
+			await conf.flush();
+			conf.writeToDisk();
+			await conf.flush();
+			assert.strictEqual(writes, 1);
+
+			// Loading a store that needs no change writes nothing either
+			const reopened = new Conf({cwd, encryption: countingEncryption});
+			await reopened.load();
+			await reopened.flush();
+			assert.strictEqual(reopened.get('foo'), 'bar');
+			assert.strictEqual(writes, 1);
+		});
+
+		it('`writeTimeout` - writes at once, then collects the later changes into one write', async () => {
+			const written: unknown[] = [];
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				writeTimeout: 100,
+				encryption: {
+					async encrypt(data) {
+						written.push(JSON.parse(data));
+						return encode(data);
+					},
+					decrypt: encryption.decrypt,
+				},
+			});
+			await conf.load();
+
+			conf.set('count', 1);
+			conf.set('count', 2);
+			conf.set('count', 3);
+			await until(() => !conf.hasUnwrittenChanges);
+			assert.deepStrictEqual(written, [{count: 1}, {count: 3}]);
+			assert.deepStrictEqual(readEncodedFile(conf.path), {count: 3});
+		});
+
+		it('`flush()` does not wait for `writeTimeout`', async () => {
+			const conf = new Conf({cwd: createTempDirectory(), mode: 'async', writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('count', 1);
+			conf.set('count', 2);
+			await conf.flush();
+			assert.deepStrictEqual(readPlainFile(conf.path), {count: 2});
+		});
+
+		it('`writeToDisk()` requests the write and returns at once', async () => {
+			const conf = new Conf({cwd: createTempDirectory(), mode: 'async', writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('count', 1);
+			// Waits for `writeTimeout`
+			conf.set('count', 2);
+
+			conf.writeToDisk();
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+			await until(() => !conf.hasUnwrittenChanges);
+			assert.deepStrictEqual(readPlainFile(conf.path), {count: 2});
+		});
+
+		it('`encryption` turns on async mode, even with `mode: \'sync\'`, and no plaintext reaches the disk', async () => {
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), mode: 'sync', encryption: held.encryption});
+			assert.throws(() => conf.get('password'), {message: /not loaded/});
+
+			await conf.load();
+			conf.set('password', 'hunter2');
+			assert.strictEqual(held.calls.length, 1);
+			// Nothing is on disk before the encryption has succeeded
+			await setTimeout(20);
+			assert.strictEqual(fs.existsSync(conf.path), false);
+
+			held.releaseAll();
+			await conf.flush();
+			assert.ok(!fs.readFileSync(conf.path, 'utf8').includes('hunter2'));
+			assert.deepStrictEqual(readEncodedFile(conf.path), {password: 'hunter2'});
+		});
+
+		it('a failed `load()` rejects every call and leaves the file alone', async () => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			fs.writeFileSync(configPath, 'not decryptable');
+
+			const conf = new Conf({
+				cwd,
+				defaults: {foo: 'bar'},
+				encryption: {
+					encrypt: encryption.encrypt,
+					async decrypt() {
+						throw new Error('cannot decrypt');
+					},
+				},
+			});
+
+			await assert.rejects(conf.load(), {message: 'cannot decrypt'});
+			await assert.rejects(conf.load(), {message: 'cannot decrypt'});
+			assert.throws(() => conf.get('foo'), {message: /not loaded/});
+
+			await conf.flush();
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.strictEqual(fs.readFileSync(configPath, 'utf8'), 'not decryptable');
+		});
+
+		it('`flush()` before `load()` writes nothing, and during `load()` it waits for it', async () => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			fs.writeFileSync(configPath, encode(JSON.stringify({foo: 'bar'})));
+
+			const release = Promise.withResolvers<void>();
+			const conf = new Conf({
+				cwd,
+				defaults: {unicorn: true},
+				encryption: {
+					encrypt: encryption.encrypt,
+					async decrypt(data) {
+						await release.promise;
+						return decode(data);
+					},
+				},
+			});
+
+			conf.writeToDisk();
+			await conf.flush();
+			assert.deepStrictEqual(readEncodedFile(configPath), {foo: 'bar'});
+
+			const loading = conf.load();
+			let isFlushed = false;
+			const flushing = (async () => {
+				await conf.flush();
+				isFlushed = true;
+			})();
+			await setTimeout(20);
+			assert.strictEqual(isFlushed, false);
+
+			release.resolve();
+			await loading;
+			await flushing;
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readEncodedFile(configPath), {foo: 'bar', unicorn: true});
+		});
+
+		it('keeps `schema`, `defaults` and `clearInvalidConfig`', async () => {
+			type Store = {count: number; name?: string};
+			const schema: Schema<Store> = {
+				count: {type: 'number', default: 1},
+				name: {type: 'string'},
+			};
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const invalidData = JSON.stringify({count: 'many'});
+			fs.writeFileSync(configPath, invalidData);
+
+			await assert.rejects(new Conf<Store>({cwd, mode: 'async', schema}).load(), {message: /Config schema violation/});
+			assert.strictEqual(fs.readFileSync(configPath, 'utf8'), invalidData);
+
+			const conf = new Conf<Store>({
+				cwd,
+				mode: 'async',
+				schema,
+				clearInvalidConfig: true,
+				defaults: {count: 2},
+			});
+			await conf.load();
+			assert.strictEqual(conf.get('count'), 2);
+
+			assert.throws(() => {
+				conf.set('count', 'many');
+			}, {message: /Config schema violation/});
+			assert.strictEqual(conf.get('count'), 2);
+
+			await conf.flush();
+			assert.deepStrictEqual(readPlainFile(configPath), {count: 2});
+		});
+
+		it('keeps `serialize` and `deserialize`', async () => {
+			const cwd = createTempDirectory();
+			const createConf = () => new Conf({
+				cwd,
+				mode: 'async',
+				serialize: value => `custom:${JSON.stringify(value)}`,
+				deserialize: text => JSON.parse(text.slice('custom:'.length)) as Record<string, unknown>,
+			});
+
+			const conf = createConf();
+			await conf.load();
+			conf.set('foo', 'bar');
+			await conf.flush();
+			assert.strictEqual(fs.readFileSync(conf.path, 'utf8'), 'custom:{"foo":"bar"}');
+
+			const reopened = createConf();
+			await reopened.load();
+			assert.strictEqual(reopened.get('foo'), 'bar');
+		});
+
+		it('keeps `configFileMode`', async () => {
+			if (process.platform === 'win32') {
+				return;
+			}
+
+			const conf = new Conf({cwd: createTempDirectory(), mode: 'async', configFileMode: 0o600});
+			await conf.load();
+			conf.set('foo', 'bar');
+			await conf.flush();
+			// eslint-disable-next-line no-bitwise
+			assert.strictEqual(fs.statSync(conf.path).mode & 0o777, 0o600);
+		});
+
+		it('writes without `atomically` in a Snap, as sync mode does', async t => {
+			const nonAtomicWrite = t.mock.method(fs.promises, 'writeFile');
+			const conf = new Conf({cwd: createTempDirectory(), mode: 'async'});
+			await conf.load();
+
+			conf.set('foo', 'bar');
+			await conf.flush();
+			assert.strictEqual(nonAtomicWrite.mock.callCount(), 0);
+
+			const {SNAP} = process.env;
+			process.env.SNAP = '/snap/conf';
+
+			try {
+				conf.set('foo', 'baz');
+				await conf.flush();
+			} finally {
+				if (SNAP === undefined) {
+					delete process.env.SNAP;
+				} else {
+					process.env.SNAP = SNAP;
+				}
+			}
+
+			assert.strictEqual(nonAtomicWrite.mock.callCount(), 1);
+			assert.deepStrictEqual(readPlainFile(conf.path), {foo: 'baz'});
+		});
+
+		it('async mode refuses the `watch` option before any file I/O', () => {
+			const cwd = path.join(createTempDirectory(), 'missing');
+			const encryption = {
+				encrypt: async (data: string) => Buffer.from(data),
+				decrypt: async (data: Buffer) => data.toString(),
+			};
+
+			assert.throws(() => {
+				new Conf({cwd, mode: 'async', watch: true});
+			}, {message: 'The `watch` option is not supported in async mode.'});
+
+			// `encryption` turns on async mode
+			assert.throws(() => {
+				new Conf({cwd, encryption, watch: true});
+			}, {message: 'The `watch` option is not supported in async mode.'});
+
+			assert.strictEqual(fs.existsSync(cwd), false);
+		});
+
+		it('async mode refuses `clearCache()` without reading the file', async t => {
+			const cwd = createTempDirectory();
+			const conf = new Conf({cwd, mode: 'async'});
+			const refusal = {message: '`clearCache()` is not supported in async mode.'};
+
+			assert.throws(() => {
+				conf.clearCache();
+			}, refusal);
+
+			await conf.load();
+			conf.set('foo', 'bar');
+			await conf.flush();
+
+			// A change by another process is not picked up
+			fs.writeFileSync(conf.path, JSON.stringify({foo: 'changed'}));
+			const read = t.mock.method(fs, 'readFileSync');
+			assert.throws(() => {
+				conf.clearCache();
+			}, refusal);
+			assert.strictEqual(read.mock.callCount(), 0);
+			assert.strictEqual(conf.get('foo'), 'bar');
+		});
 	});
 });

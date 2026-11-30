@@ -42,6 +42,8 @@ Or [create a subclass](https://github.com/sindresorhus/electron-store/blob/main/
 
 Changes are written to disk atomically, so if the process crashes during a write, it will not corrupt the existing config.
 
+By default, the config file is read and written synchronously. See the [`mode`](#mode) option for a store that does its file I/O asynchronously.
+
 ### Conf(options?)
 
 Returns a new instance.
@@ -187,6 +189,16 @@ const store = new Conf({
 > [!NOTE]
 > The version the migrations use refers to the **project version** by default. If you want to change this behavior, specify the [`projectVersion`](#projectVersion) option.
 
+In async [`mode`](#mode), a handler can be async:
+
+- [`.load()`](#load) awaits each handler before it runs the next one.
+- Inside a handler, the store works as usual, also after an `await`. Outside of the handlers, the store stays unusable until `.load()` has resolved.
+- Nothing a handler changes is written before the load finishes, not even when the handler calls `.writeToDisk()`. The changes of all handlers are written together after the last one.
+- When a handler throws or rejects, its changes are dropped and `.load()` rejects. The handlers that finished before it are kept and written, so only the failed handler and the ones after it run again next time.
+- A handler cannot await `.flush()` of the store it migrates. Other stores that are already loaded work normally inside a handler.
+
+In sync mode, a promise returned by a handler is not awaited.
+
 #### beforeEachMigration
 
 Type: `Function`\
@@ -202,6 +214,8 @@ The function receives the store as the first argument and a context object as th
 - `versions` - All the versions with a migration step.
 
 This can be useful for logging purposes, preparing migration data, etc.
+
+In async [`mode`](#mode), the callback can be async and is awaited.
 
 Example:
 
@@ -279,6 +293,77 @@ Overrides `projectName`.
 By default the config is stored in the [system user's config directory](https://github.com/sindresorhus/env-paths#pathsconfig); running under another user reads a different store. Set `cwd` to share across users.
 
 The only use-case I can think of is having the config located in the app directory or on some external storage.
+
+#### mode
+
+Type: `'sync' | 'async'`\
+Default: `'sync'`
+
+How the store reads and writes its file.
+
+With `'sync'`, the constructor reads the file and every write is synchronous.
+
+With `'async'`, the constructor does no file I/O:
+
+- You must await [`.load()`](#load) before you use the store. Until it has resolved, reading, changing or watching the store throws.
+- After that, reads and changes are still synchronous. A change is visible in memory at once and is written to the file in the background.
+- The store writes one thing at a time, and each write takes the latest data. An older write can never replace a newer one.
+- Await [`.flush()`](#flush) when the data has to be on disk, for example before the process exits.
+- A failed write does not throw. It is logged with `console.error` (the error only, never the data) and [`.hasUnwrittenChanges`](#hasunwrittenchanges) stays `true`. The next write, `.writeToDisk()` or `.flush()` tries again.
+- The [`watch`](#watch) option and `.clearCache()` are not supported. Both throw.
+
+```js
+import Conf from 'conf';
+
+const config = new Conf({projectName: 'foo', mode: 'async'});
+
+await config.load();
+
+config.set('unicorn', '🦄');
+console.log(config.get('unicorn'));
+//=> '🦄'
+
+await config.flush();
+```
+
+The [`encryption`](#encryption) option always turns on `'async'`, even when you set `mode: 'sync'`.
+
+#### encryption
+
+Type: `object`\
+Default: `undefined`
+
+Functions that encrypt the config before it is written and decrypt it after it is read:
+
+- `encrypt(data: string): Promise<Buffer>`
+- `decrypt(data: Buffer): Promise<string>`
+
+Both must return a promise. Setting this option turns on async [`mode`](#mode), so you must await [`.load()`](#load) before you use the store.
+
+> [!NOTE]
+> Before version 16, these functions were synchronous and a store with encryption was read in the constructor.
+
+Nothing is written before `encrypt` has resolved. When it rejects, the write counts as failed.
+
+Example with the `safeStorage` module of Electron:
+
+```js
+import {safeStorage} from 'electron';
+import Conf from 'conf';
+
+const config = new Conf({
+	projectName: 'foo',
+	encryption: {
+		encrypt: data => safeStorage.encryptStringAsync(data),
+		decrypt: async data => {
+			const {result} = await safeStorage.decryptStringAsync(data);
+			return result;
+		}
+	}
+});
+
+await config.load();
+```
 
 #### fileExtension
 
@@ -376,6 +461,8 @@ Default: `false`
 
 Watch for any changes in the config file and call the callback for `onDidChange` or `onDidAnyChange` if set. This is useful if there are multiple processes changing the same config file.
 
+Not supported in async [`mode`](#mode): the constructor throws.
+
 #### configFileMode
 
 Type: `number`\
@@ -389,6 +476,17 @@ You would usually not need this, but it could be useful if you use a custom `cwd
 
 > [!NOTE]
 > Setting restrictive permissions can cause problems if different users need to read the file. A common problem is a user running your tool with and without `sudo` and then not being able to access the config the second time.
+
+#### writeTimeout
+
+Type: `number`\
+Default: `0`
+
+The first change is written right away. The changes of the following `writeTimeout` milliseconds are collected into one more write at the end of that time.
+
+With `0`, every change is written right away.
+
+Use [`.writeToDisk()`](#writetodisk) or [`.flush()`](#flush) to write without waiting.
 
 ### Instance
 
@@ -511,6 +609,48 @@ config.store = {
 
 Get the path to the config file.
 
+#### .load()
+
+Returns a `Promise` that resolves when the store has been read from the config file.
+
+Required in async [`mode`](#mode) before anything else. It reads and decrypts the file, applies the `defaults` and runs the [`migrations`](#migrations). All calls share one load.
+
+The promise rejects when the file cannot be read or decrypted, when the data does not match the `schema`, or when a migration fails. The store then stays unusable, and later calls reject with the same error. A failed write of the loaded data does not reject it.
+
+In sync mode, the constructor has already loaded the store, so this resolves right away.
+
+#### .flush()
+
+Returns a `Promise` that resolves when the store has finished writing.
+
+A write that waits for [`writeTimeout`](#writetimeout) is started right away. In async [`mode`](#mode), this also waits for the write in flight and for changes made in the meantime. When the store is still loading, it waits for the load first. Nothing is written when the disk is already up to date.
+
+The promise does not reject when a write fails. The failed write is not repeated in the same call. Check [`.hasUnwrittenChanges`](#hasunwrittenchanges) afterwards if you need to know:
+
+```js
+await config.flush();
+
+if (config.hasUnwrittenChanges) {
+	// The last write failed. Call `.flush()` again to retry.
+}
+```
+
+#### .writeToDisk()
+
+Write the data without waiting for [`writeTimeout`](#writetimeout).
+
+In sync mode, the file is written before this returns, and a failure throws.
+
+In async [`mode`](#mode), this only requests the write and returns at once. The write happens after the one in flight, if any. Use [`.flush()`](#flush) to wait for it. Nothing is requested when the disk is already up to date, or before `.load()` has finished.
+
+#### .hasUnwrittenChanges
+
+Type: `boolean`
+
+Whether the store has changes that are not on disk yet. Read-only.
+
+In async [`mode`](#mode), this is `true` while a write waits for [`writeTimeout`](#writetimeout), is queued or is in flight, and after a write has failed. It turns `false` only when the latest data has been written.
+
 ## FAQ
 
 ### How is this different from [`configstore`](https://github.com/yeoman/configstore)?
@@ -553,7 +693,24 @@ module.exports = {
 
 ### Can I use async operations in migrations?
 
-Conf is synchronous by design, so this is not possible. As a workaround, you could use [`make-synchronous`](https://github.com/sindresorhus/make-synchronous) to convert asynchrnous functions to synchronous (with caveats):
+Yes, in async [`mode`](#mode). The handlers can be async there and are awaited by `.load()`:
+
+```js
+import Conf from 'conf';
+
+const config = new Conf({
+	mode: 'async',
+	migrations: {
+		'0.0.1': async store => {
+			store.set('migrated', await asyncFunction());
+		}
+	}
+});
+
+await config.load();
+```
+
+In sync mode this is not possible. As a workaround, you could use [`make-synchronous`](https://github.com/sindresorhus/make-synchronous) to convert asynchronous functions to synchronous (with caveats):
 
 ```js
 import Conf from 'conf';
