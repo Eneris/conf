@@ -384,6 +384,132 @@ describe('Migrations', () => {
 			}, {message: 'Please specify the `projectVersion` option.'});
 		});
 
+		it('should not move the recorded version backwards when an older project version opens the store', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {seed: true});
+
+			const ran: string[] = [];
+
+			new Conf({
+				cwd,
+				projectVersion: '2.0.0',
+				migrations: {
+					'2.0.0'(store) {
+						ran.push('2.0.0');
+						store.set('phase', 'two');
+					},
+				},
+			});
+
+			assert.deepStrictEqual(ran, ['2.0.0']);
+			new Conf({cwd}).set('user', 'kept');
+
+			// An older app opens the same file. Nothing may run, and it must not claim the store is at its own version.
+			new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'() {
+						ran.push('1.0.0');
+					},
+					'2.0.0'() {
+						ran.push('2.0.0');
+					},
+				},
+			});
+
+			assert.deepStrictEqual(ran, ['2.0.0']);
+			assert.strictEqual(getMigrationVersion(new Conf({cwd, projectVersion: '1.0.0'})), '2.0.0');
+			assert.strictEqual(new Conf({cwd, projectVersion: '1.0.0'}).get('phase'), 'two');
+			assert.strictEqual(new Conf({cwd, projectVersion: '1.0.0'}).get('user'), 'kept');
+
+			// Opening with the newer version again must not run the migration a second time.
+			new Conf({
+				cwd,
+				projectVersion: '2.0.0',
+				migrations: {
+					'2.0.0'() {
+						ran.push('2.0.0');
+					},
+				},
+			});
+
+			assert.deepStrictEqual(ran, ['2.0.0']);
+			assert.strictEqual(new Conf({cwd, projectVersion: '2.0.0'}).get('user'), 'kept');
+		});
+
+		it('should not move the recorded version backwards when a downgrade runs a range migration', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {__internal__: {migrations: {version: '2.0.0'}}});
+
+			const ran: string[] = [];
+
+			new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'>=1.0.0'() {
+						ran.push('>=1.0.0');
+					},
+				},
+			});
+
+			assert.deepStrictEqual(ran, []);
+			assert.strictEqual(getMigrationVersion(new Conf({cwd, projectVersion: '1.0.0'})), '2.0.0');
+		});
+
+		it('should run the steps between two versions exactly once across a downgrade and an upgrade', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {seed: true});
+
+			const ran: string[] = [];
+			const migrations = {
+				'1.5.0'() {
+					ran.push('1.5.0');
+				},
+				'2.0.0'() {
+					ran.push('2.0.0');
+				},
+				'3.0.0'() {
+					ran.push('3.0.0');
+				},
+			};
+
+			new Conf({cwd, projectVersion: '3.0.0', migrations});
+			assert.deepStrictEqual(ran, ['1.5.0', '2.0.0', '3.0.0']);
+
+			ran.length = 0;
+			new Conf({cwd, projectVersion: '2.0.0', migrations});
+			assert.deepStrictEqual(ran, []);
+
+			ran.length = 0;
+			new Conf({cwd, projectVersion: '3.0.0', migrations});
+			assert.deepStrictEqual(ran, []);
+		});
+
+		it('should not run a step the recorded version already covers when the project version is older', () => {
+			const cwd = createTempDirectory();
+			createExistingConfig(cwd, {__internal__: {migrations: {version: '2.0.0'}}});
+
+			const ran: string[] = [];
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'() {
+						ran.push('1.0.0');
+					},
+					'2.0.0'() {
+						ran.push('2.0.0');
+					},
+				},
+			});
+
+			assert.deepStrictEqual(ran, []);
+			assert.strictEqual(getMigrationVersion(conf), '2.0.0');
+		});
+
 		it('migrations - should save the project version when a migration occurs', () => {
 			const cwd = createTempDirectory();
 			createExistingConfig(cwd);

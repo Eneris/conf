@@ -212,6 +212,8 @@ The store keeps its migration bookkeeping in the config file under a reserved `_
 
 Migrations do not run for a config file that does not exist yet. There is no old data to migrate, so the store starts at the current project version. A config file that exists but has no recorded version is still migrated, which covers an app that shipped before it had migrations. For setup work on a store created from scratch, use [`initMigration`](#initmigration).
 
+The recorded version never moves backwards, so running an older `projectVersion` does not run those migrations again.
+
 Example:
 
 ```js

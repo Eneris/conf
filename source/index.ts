@@ -974,7 +974,9 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			storeBackup = cloneWithNullProto(this.store);
 		}
 
-		if (this._isVersionInRangeFormat(previousMigratedVersion) || !semver.eq(previousMigratedVersion, versionToMigrate)) {
+		// Record the version a store with no version has reached, and only ever move the recorded one forward. An app that runs an older `projectVersion` than the store was migrated with must not rewrite the recorded version, since the migrations would then run again on the next upgrade.
+		const recordedVersion = getProperty(this.#cache!, MIGRATION_KEY) as string | undefined;
+		if (recordedVersion === undefined || this._isVersionInRangeFormat(recordedVersion) || semver.gt(versionToMigrate, recordedVersion)) {
 			this._set(MIGRATION_KEY, versionToMigrate);
 		}
 	}
