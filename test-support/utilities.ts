@@ -5,19 +5,30 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {temporaryDirectory} from 'tempy';
 import {deleteSync} from 'del';
 import Conf from '../source/index.js';
+import type {BeforeEachMigrationContext} from '../source/types.js';
 
 const scheduledCleanups = new Set<string>();
 const pendingCleanups = new Set<() => void>();
 const trackedConfs = new Set<Conf>();
 let projectNameSequence = 0;
+let isExitCleanupRegistered = false;
 
-process.on('exit', () => {
-	for (const directory of scheduledCleanups) {
-		deleteSync(directory, {force: true});
+const scheduleCleanup = (directory: string): void => {
+	scheduledCleanups.add(directory);
+
+	if (isExitCleanupRegistered) {
+		return;
 	}
 
-	scheduledCleanups.clear();
-});
+	isExitCleanupRegistered = true;
+	process.on('exit', () => {
+		for (const scheduledDirectory of scheduledCleanups) {
+			deleteSync(scheduledDirectory, {force: true});
+		}
+
+		scheduledCleanups.clear();
+	});
+};
 
 /**
 Test utilities for reducing duplication in migration tests.
@@ -28,7 +39,7 @@ export type MigrationTestOptions = {
 	migrations?: Record<string, (store: Conf) => void>;
 	schema?: Record<string, unknown>;
 	defaults?: Record<string, unknown>;
-	beforeEachMigration?: (store: Conf, context: any) => void;
+	beforeEachMigration?: (store: Conf, context: BeforeEachMigrationContext) => void;
 	initialData?: Record<string, unknown>;
 	clearInvalidConfig?: boolean;
 	accessPropertiesByDotNotation?: boolean;
@@ -54,12 +65,12 @@ export function createMigrationTest(options: MigrationTestOptions): {
 } {
 	const cwd = options.cwd ?? temporaryDirectory();
 
-	if (!options.cwd) {
-		scheduledCleanups.add(cwd);
+	if (options.cwd === undefined || options.cwd === '') {
+		scheduleCleanup(cwd);
 	}
 
-	const sanitizedExtension = (options.fileExtension ?? 'json').replace(/^\.+/, '');
-	const extensionSuffix = sanitizedExtension ? `.${sanitizedExtension}` : '';
+	const sanitizedExtension = (options.fileExtension ?? 'json').replace(/^\.+/v, '');
+	const extensionSuffix = sanitizedExtension === '' ? '' : `.${sanitizedExtension}`;
 	const fileName = `${options.configName ?? 'config'}${extensionSuffix}`;
 	const configPath = path.join(cwd, fileName);
 
@@ -76,36 +87,15 @@ export function createMigrationTest(options: MigrationTestOptions): {
 		cwd,
 		projectVersion: options.projectVersion,
 		migrations: options.migrations,
+		// Only add optional properties if they are defined
+		...(options.schema !== undefined && {schema: options.schema}),
+		...(options.defaults !== undefined && {defaults: options.defaults}),
+		...(options.beforeEachMigration !== undefined && {beforeEachMigration: options.beforeEachMigration}),
+		...(options.clearInvalidConfig !== undefined && {clearInvalidConfig: options.clearInvalidConfig}),
+		...(options.accessPropertiesByDotNotation !== undefined && {accessPropertiesByDotNotation: options.accessPropertiesByDotNotation}),
+		...(options.configName !== undefined && {configName: options.configName}),
+		...(options.fileExtension !== undefined && {fileExtension: options.fileExtension}),
 	};
-
-	// Only add optional properties if they are defined
-	if (options.schema !== undefined) {
-		confOptions.schema = options.schema;
-	}
-
-	if (options.defaults !== undefined) {
-		confOptions.defaults = options.defaults;
-	}
-
-	if (options.beforeEachMigration !== undefined) {
-		confOptions.beforeEachMigration = options.beforeEachMigration;
-	}
-
-	if (options.clearInvalidConfig !== undefined) {
-		confOptions.clearInvalidConfig = options.clearInvalidConfig;
-	}
-
-	if (options.accessPropertiesByDotNotation !== undefined) {
-		confOptions.accessPropertiesByDotNotation = options.accessPropertiesByDotNotation;
-	}
-
-	if (options.configName !== undefined) {
-		confOptions.configName = options.configName;
-	}
-
-	if (options.fileExtension !== undefined) {
-		confOptions.fileExtension = options.fileExtension;
-	}
 
 	const conf = new Conf(confOptions);
 
@@ -134,7 +124,7 @@ export const createTempDirectory = (): string => {
 	registerCleanup(() => {
 		deleteSync(directory, {force: true});
 	});
-	scheduledCleanups.add(directory);
+	scheduleCleanup(directory);
 	return directory;
 };
 
@@ -153,10 +143,10 @@ export const createNullProtoObject = <T extends Record<string, unknown>>(obj: T)
 /**
 Waits until the condition holds, for a background write for example.
 */
-export const until = async (condition: () => boolean): Promise<void> => {
+export const until = async (isSatisfied: () => boolean): Promise<void> => {
 	const deadline = Date.now() + 5000;
 
-	while (!condition()) {
+	while (!isSatisfied()) {
 		if (Date.now() > deadline) {
 			throw new Error('Timed out waiting for a condition');
 		}
@@ -191,7 +181,7 @@ export function createVersionTest(versions: string[]): Record<string, (store: Co
 
 	for (const version of versions) {
 		migrations[version] = (store: Conf) => {
-			store.set(`migrated_${version.replaceAll(/\W/g, '_')}`, true);
+			store.set(`migrated_${version.replaceAll(/\W/gv, '_')}`, true);
 		};
 	}
 
@@ -252,17 +242,19 @@ export const invalidDataScenarios = {
 		migration(store: Conf) {
 			const settings = store.get('settings');
 
-			if (typeof settings === 'string') {
-				const parsed: Record<string, string> = {};
-				for (const pair of settings.split(',')) {
-					const [key, value] = pair.split('=');
-					if (key && value) {
-						parsed[key] = value;
-					}
-				}
-
-				store.set('settings', parsed);
+			if (typeof settings !== 'string') {
+				return;
 			}
+
+			const parsed: Record<string, string> = {};
+			for (const pair of settings.split(',')) {
+				const [key, value] = pair.split('=', 2);
+				if (key !== undefined && key !== '' && value !== undefined && value !== '') {
+					parsed[key] = value;
+				}
+			}
+
+			store.set('settings', parsed);
 		},
 	},
 } as const;
@@ -274,11 +266,11 @@ export const specialCharacterData = {
 	unicode: '🦄✨🌈 Unicode test',
 	emojiKey: '🔑',
 	mixedScripts: 'Hello 世界 🌍 مرحبا',
-	controlChars: 'before\u0000\u0001\u0002after',
+	controlChars: 'before\u{0}\u{1}\u{2}after',
 	rtlText: 'العربية עברית',
 	mathematical: '∑∞≠≤≥∆π√',
 	quotesAndEscapes: '"\'`\\n\\t\\r\\\\',
-	zeroWidth: 'invisible\u200B\u200C\u200Dchars',
+	zeroWidth: 'invisible\u{200B}\u{200C}\u{200D}chars',
 } as const;
 
 /**
@@ -321,8 +313,9 @@ export const assertions = {
 	*/
 	migrationsCompleted(conf: Conf, expectedMigrations: string[]) {
 		for (const migration of expectedMigrations) {
-			const key = migration.replaceAll(/\W/g, '_');
-			if (!conf.has(`migrated_${key}`) && !conf.get(migration)) {
+			const key = migration.replaceAll(/\W/gv, '_');
+			const hasRun = conf.has(`migrated_${key}`) || Boolean(conf.get(migration));
+			if (!hasRun) {
 				throw new Error(`Migration ${migration} did not run`);
 			}
 		}

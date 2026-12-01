@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Runner that executes each Electron test in a separate isolated instance.
+ Runner that executes each Electron test in a separate isolated instance.
  */
 
 import {spawn, execSync} from 'node:child_process';

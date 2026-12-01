@@ -7,27 +7,30 @@ import {
 	trackConf,
 	runRegisteredCleanups,
 	resetTrackedConfs,
-} from './_utilities.js';
+} from '../test-support/utilities.js';
 
 const fixture = '🦄';
 
 // Helper to create encryption config for safeStorage
-// The encryption hooks are async only, so the sync safeStorage calls are wrapped in promises
 const createSafeStorageEncryption = () => ({
-	encrypt: async (data: string) => safeStorage.encryptString(data),
-	decrypt: async (data: Buffer) => safeStorage.decryptString(data),
+	encrypt: async (data: string) => safeStorage.encryptStringAsync(data),
+	async decrypt(data: Buffer) {
+		const {result} = await safeStorage.decryptStringAsync(data);
+		return result;
+	},
 });
 
 // Exported test functions for isolated runs
 export async function test1AppReady() {
 	await app.whenReady();
 
-	if (!safeStorage.isEncryptionAvailable()) {
+	const isEncryptionAvailable = await safeStorage.isAsyncEncryptionAvailable();
+	if (!isEncryptionAvailable) {
 		throw new Error('safeStorage encryption is not available on this platform');
 	}
 
 	assert.strictEqual(app.isReady(), true, 'Electron app should be ready');
-	assert.strictEqual(safeStorage.isEncryptionAvailable(), true, 'safeStorage should be available');
+	assert.strictEqual(await safeStorage.isAsyncEncryptionAvailable(), true, 'safeStorage should be available');
 
 	runRegisteredCleanups();
 }
@@ -136,7 +139,8 @@ export async function test5InitMigration() {
 	await conf1.flush();
 
 	// The file is encrypted, and the recorded version is inside it
-	const decrypted = JSON.parse(safeStorage.decryptString(fs.readFileSync(conf1.path))) as {
+	const {result: decryptedText} = await safeStorage.decryptStringAsync(fs.readFileSync(conf1.path));
+	const decrypted = JSON.parse(decryptedText) as {
 		initialized?: boolean;
 		__internal__?: {migrations?: {version?: string}};
 	};

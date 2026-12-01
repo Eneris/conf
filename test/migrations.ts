@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/naming-convention, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-empty-function, no-new */
+/* eslint-disable @typescript-eslint/naming-convention, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-empty-function, no-new -- Migration keys are version strings, stores hold loosely typed values, and tests pass no-op migrations and construct stores only for their side effects */
 import process from 'node:process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,7 +20,7 @@ import {
 	createExistingConfig,
 	getMigrationVersion,
 	until,
-} from './_utilities.js';
+} from '../test-support/utilities.js';
 
 describe('Migrations', () => {
 	// Edge case tests for migrations
@@ -40,7 +40,7 @@ describe('Migrations', () => {
 
 			// Should run applicable migrations
 			assert.deepStrictEqual(tracker, ['range1', 'range2', 'exact']);
-			assert.ok(!conf.get('future'));
+			assert.strictEqual(conf.get('future'), undefined);
 		});
 
 		it('migrations - execution order', () => {
@@ -142,7 +142,7 @@ describe('Migrations', () => {
 						},
 					},
 				});
-			}, /Hook prevented migration/);
+			}, /Hook prevented migration/v);
 
 			// Hook should have been called for first two migrations only
 			assert.deepStrictEqual(hooks, [
@@ -174,8 +174,8 @@ describe('Migrations', () => {
 				migrations: {
 					'1.0.0'() {},
 					'2.0.0'(store) {
-						const special = store.get('special') as typeof specialCharacterData;
-						store.set('combined', Object.values(special).join(' '));
+						const storedSpecial = store.get('special') as typeof specialCharacterData;
+						store.set('combined', Object.values(storedSpecial).join(' '));
 					},
 				},
 			});
@@ -433,7 +433,7 @@ describe('Migrations', () => {
 					projectVersion: '1.0.0',
 					schema: {a: {type: 'number', default: 1}},
 					initMigration(store) {
-						store.set('a', 'not-a-number' as any);
+						store.set('a', 'not-a-number');
 					},
 				});
 			}, {message: 'Config schema violation: `a` must be number'});
@@ -476,7 +476,8 @@ describe('Migrations', () => {
 
 			assert.strictEqual(calls, 0);
 			// The file is left as it was
-			assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(cwd, 'config.json'), 'utf8')), {count: 'not-a-number'});
+			const configPath = path.join(cwd, 'config.json');
+			assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), {count: 'not-a-number'});
 		});
 
 		it('initMigration - what it wrote for a new store passes the schema on a later read', () => {
@@ -636,13 +637,24 @@ describe('Migrations', () => {
 				},
 			};
 
+			const observations = [];
 			for (const [name, write] of Object.entries(writes)) {
 				write();
 
-				assert.strictEqual(getMigrationVersion(conf), '1.0.0', `version lost after ${name}`);
-				assert.strictEqual(conf.has('__internal__'), false, `${name} exposed the internal key`);
-				assert.ok(!Object.keys(conf.store).includes('__internal__'), `${name} exposed the internal key through store`);
+				observations.push({
+					name,
+					version: getMigrationVersion(conf),
+					hasInternalKey: conf.has('__internal__'),
+					isInternalKeyInStore: Object.keys(conf.store).includes('__internal__'),
+				});
 			}
+
+			assert.deepStrictEqual(observations, Object.keys(writes).map(name => ({
+				name,
+				version: '1.0.0',
+				hasInternalKey: false,
+				isInternalKeyInStore: false,
+			})));
 
 			// Reopening re-runs nothing, so the version was never lost on the way
 			createConf();
@@ -666,11 +678,11 @@ describe('Migrations', () => {
 
 			const conf = createConf();
 			assert.throws(() => {
-				conf.set('a', 'nope' as any);
-			}, {message: /Config schema violation/});
+				conf.set('a', 'nope');
+			}, {message: /Config schema violation/v});
 			assert.throws(() => {
-				conf.store = {a: 'nope'} as any;
-			}, {message: /Config schema violation/});
+				conf.store = {a: 'nope'};
+			}, {message: /Config schema violation/v});
 
 			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
 			createConf();
@@ -940,11 +952,9 @@ describe('Migrations', () => {
 		it('migrations - should NOT throw when project version is unspecified and there are no migrations', () => {
 			const cwd = createTempDirectory();
 
-			assert.doesNotThrow(() => {
-				const conf = new Conf({cwd});
-				conf.set('foo', 'bar');
-				assert.strictEqual(conf.get('foo'), 'bar');
-			});
+			const conf = new Conf({cwd});
+			conf.set('foo', 'bar');
+			assert.strictEqual(conf.get('foo'), 'bar');
 		});
 
 		it('migrations - should not create migration metadata when migrations are not needed', () => {
@@ -975,7 +985,7 @@ describe('Migrations', () => {
 						},
 					},
 				});
-			}, /Oops! This migration failed/);
+			}, /Oops! This migration failed/v);
 
 			// Verify that successful migration 1.5.0 was preserved
 			// but failed migration 2.0.0 was rolled back
@@ -1003,12 +1013,17 @@ describe('Migrations', () => {
 
 			assert.throws(() => {
 				new Conf({cwd, projectVersion: '2.0.0', migrations});
-			}, /a later migration failed/);
+			}, /a later migration failed/v);
+
+			// Nothing is recorded for the range
+			const configPath = path.join(cwd, 'config.json');
+			const data = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {__internal__?: unknown};
+			assert.strictEqual(data.__internal__, undefined);
 
 			// Recording `>=1.0.0` would make every later construction throw `Invalid Version`, because a range cannot be compared as a version.
 			assert.throws(() => {
 				new Conf({cwd, projectVersion: '2.0.0', migrations});
-			}, /a later migration failed/);
+			}, /a later migration failed/v);
 
 			assert.strictEqual(getMigrationVersion(new Conf({cwd, projectVersion: '2.0.0'})), undefined);
 		});
@@ -1039,7 +1054,7 @@ describe('Migrations', () => {
 			const cwd = createTempDirectory();
 			createExistingConfig(cwd);
 
-			const store = new Conf({
+			const conf = new Conf({
 				cwd,
 				projectVersion: '1.0.0',
 				migrations: {
@@ -1049,14 +1064,14 @@ describe('Migrations', () => {
 				},
 			});
 
-			assert.deepStrictEqual(store.store, createNullProtoObject({foo: 'bar'}));
-			assert.strictEqual(store.get('__internal__'), undefined);
-			assert.strictEqual(store.has('__internal__'), false);
-			assert.strictEqual(store.size, 1);
-			assert.deepStrictEqual([...store], [['foo', 'bar']]);
+			assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+			assert.strictEqual(conf.get('__internal__'), undefined);
+			assert.strictEqual(conf.has('__internal__'), false);
+			assert.strictEqual(conf.size, 1);
+			assert.deepStrictEqual([...conf], [['foo', 'bar']]);
 
 			// The version is still persisted.
-			assert.strictEqual(getMigrationVersion(store), '1.0.0');
+			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
 		});
 
 		it('migrations - does not leak the internal key to the object it was given when an assignment fails', () => {
@@ -1130,7 +1145,7 @@ describe('Migrations', () => {
 			assert.strictEqual(getMigrationVersion(conf1), '1.0.0');
 
 			// Overwrite the entire store
-			conf1.store = {newData: 'test'} as any;
+			conf1.store = {newData: 'test'};
 
 			// Verify internal data was preserved
 			assert.strictEqual(getMigrationVersion(conf1), '1.0.0');
@@ -1152,7 +1167,7 @@ describe('Migrations', () => {
 			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
 
 			// Clear the store
-			conf.store = {} as any;
+			conf.store = {};
 
 			// Verify internal data was preserved
 			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
@@ -1173,7 +1188,7 @@ describe('Migrations', () => {
 			});
 
 			// Set the entire store
-			conf.store = {newData: 'test'} as any;
+			conf.store = {newData: 'test'};
 
 			// Verify internal data was preserved
 			assert.strictEqual(getMigrationVersion(conf), '1.0.0');
@@ -1189,7 +1204,7 @@ describe('Migrations', () => {
 				migrations: {'1.0.0': createMigration('initial')},
 			});
 
-			assert.ok(conf1.get('initial'));
+			assert.strictEqual(conf1.get('initial'), true);
 
 			// Test rollback on failure during multi-step migration
 			assert.throws(() => {
@@ -1205,7 +1220,7 @@ describe('Migrations', () => {
 						'3.0.0': createMigration('v3'),
 					},
 				});
-			}, /Critical failure at v2\.0\.0/);
+			}, /Critical failure at v2\.0\.0/v);
 
 			// Verify partial rollback - successful migrations are kept
 			const conf2 = new Conf({cwd, projectVersion: '1.0.0'});
@@ -1232,8 +1247,8 @@ describe('Migrations', () => {
 			});
 
 			assert.deepStrictEqual(tracker, ['stable1', 'alpha', 'beta1', 'beta2', 'beta3']);
-			assert.ok(!conf.get('rc'));
-			assert.ok(!conf.get('stable2'));
+			assert.strictEqual(conf.get('rc'), undefined);
+			assert.strictEqual(conf.get('stable2'), undefined);
 		});
 
 		it('migrations - data corruption recovery', () => {
@@ -1256,7 +1271,7 @@ describe('Migrations', () => {
 				},
 			});
 
-			assert.ok(conf.get('recovered'), 'Should recover from corrupted JSON');
+			assert.strictEqual(conf.get('recovered'), true, 'Should recover from corrupted JSON');
 		});
 
 		it('migrations - concurrent modification detection', () => {
@@ -1305,7 +1320,7 @@ describe('Migrations', () => {
 		});
 
 		it('migrations - memory pressure with large datasets', () => {
-			if (process.env.CI) {
+			if (process.env.CI !== undefined && process.env.CI !== '') {
 				// Skip memory-intensive test in CI
 				return;
 			}
@@ -1378,14 +1393,14 @@ describe('Migrations', () => {
 				projectVersion: '2.0.0',
 				migrations: {
 					'2.0.0'(store) {
-						const user = store.get('user') as any;
+						const user = store.get('user') as {name: string; email: string; age: number};
 						// Breaking change: split name, change age to birthYear
-						const [firstName = '', lastName = ''] = (user.name as string).split(' ');
+						const [firstName = '', lastName = ''] = user.name.split(' ', 2);
 						store.set('user', {
 							firstName,
 							lastName,
 							email: user.email,
-							birthYear: new Date().getFullYear() - (user.age as number),
+							birthYear: new Date().getFullYear() - user.age,
 						});
 					},
 				},
@@ -1403,7 +1418,7 @@ describe('Migrations', () => {
 				},
 			});
 
-			const user = conf2.get('user') as any;
+			const user = conf2.get('user') as {firstName: string; lastName: string; email: string; birthYear: number};
 			assert.strictEqual(user.firstName, 'John');
 			assert.strictEqual(user.lastName, 'Doe');
 			assert.strictEqual(user.email, 'john@example.com');
@@ -1420,7 +1435,7 @@ describe('Migrations', () => {
 					'1.0.0'(store) {
 						store.set('binary', base64Data);
 						store.set('newlines', 'line1\r\nline2\nline3\r');
-						store.set('unicode', '\u0000\uFFFF\uD800\uDC00'); // Null, max BMP, surrogate pair
+						store.set('unicode', '\u{0}\u{FFFF}\u{10000}'); // Null, max BMP, surrogate pair
 					},
 				},
 			});
@@ -1444,7 +1459,7 @@ describe('Migrations', () => {
 				},
 			});
 
-			assert.ok(conf2.get('migrated'));
+			assert.strictEqual(conf2.get('migrated'), true);
 		});
 
 		it('migrations - file system edge cases', () => {
@@ -1461,24 +1476,25 @@ describe('Migrations', () => {
 
 			// Note: Atomic writes can succeed even on read-only files by writing to temp and renaming
 			// So we test that migrations work even with read-only files (which is actually good behavior)
+			// Windows and root ignore the read-only mode, so there the file stays writable
 			if (process.platform !== 'win32' && process.getuid?.() !== 0) {
 				fs.chmodSync(configPath, 0o444); // Read-only
-
-				// Should NOT throw - atomic writes work around read-only files
-				const conf2 = new Conf({
-					cwd,
-					projectVersion: '2.0.0',
-					migrations: {
-						'2.0.0'(store) {
-							store.set('test', 'modified');
-						},
-					},
-				});
-
-				assert.strictEqual(conf2.get('test'), 'modified', 'Migration should succeed despite read-only file');
-
-				fs.chmodSync(configPath, 0o644); // Restore write permission
 			}
+
+			// Should NOT throw - atomic writes work around read-only files
+			const conf2 = new Conf({
+				cwd,
+				projectVersion: '2.0.0',
+				migrations: {
+					'2.0.0'(store) {
+						store.set('test', 'modified');
+					},
+				},
+			});
+
+			assert.strictEqual(conf2.get('test'), 'modified', 'Migration should succeed despite read-only file');
+
+			fs.chmodSync(configPath, 0o644); // Restore write permission
 
 			// Test missing directory recovery. The store does not exist, so no migration runs, but it still has to be created and be usable.
 			fs.rmSync(cwd, {recursive: true, force: true});
@@ -1496,7 +1512,7 @@ describe('Migrations', () => {
 			assert.strictEqual(getMigrationVersion(conf3), '2.0.0', 'Should recover from missing directory');
 
 			conf3.set('recovered', true);
-			assert.ok(conf3.get('recovered'), 'Should be usable after recovering from a missing directory');
+			assert.strictEqual(conf3.get('recovered'), true, 'Should be usable after recovering from a missing directory');
 		});
 
 		it('migrations - version normalization edge cases', () => {
@@ -1510,6 +1526,7 @@ describe('Migrations', () => {
 				'1.0.0-beta+exp.sha.5114f85',
 			];
 
+			const results = [];
 			for (const version of versions) {
 				const {conf} = createMigrationTest({
 					projectVersion: version,
@@ -1520,9 +1537,10 @@ describe('Migrations', () => {
 					},
 				});
 
-				assert.strictEqual(conf.get('version'), version);
-				assert.strictEqual(getMigrationVersion(conf), version);
+				results.push({version, stored: conf.get('version'), migrated: getMigrationVersion(conf)});
 			}
+
+			assert.deepStrictEqual(results, versions.map(version => ({version, stored: version, migrated: version})));
 		});
 
 		it('migrations - recovery from partial migration state', () => {
@@ -1537,7 +1555,7 @@ describe('Migrations', () => {
 
 			// Simulate partial migration by manually setting version
 			const configPath = path.join(cwd, 'config.json');
-			const data = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+			const data = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
 			data.__internal__ = {migrations: {version: '1.5.0'}}; // Manually set to intermediate version
 			fs.writeFileSync(configPath, JSON.stringify(data, null, '\t'));
 
@@ -1558,10 +1576,10 @@ describe('Migrations', () => {
 				},
 			});
 
-			assert.ok(conf2.get('step1'));
-			assert.ok(!conf2.get('step1_retry'));
-			assert.ok(!conf2.get('step2')); // Wasn't run initially
-			assert.ok(conf2.get('step3'));
+			assert.strictEqual(conf2.get('step1'), true);
+			assert.strictEqual(conf2.get('step1_retry'), undefined);
+			assert.strictEqual(conf2.get('step2'), undefined); // Wasn't run initially
+			assert.strictEqual(conf2.get('step3'), true);
 			assertions.migrationStatePreserved(conf2, '2.0.0');
 		});
 	});
@@ -1742,14 +1760,14 @@ describe('Migrations', () => {
 			await entered.promise;
 
 			// Another caller that holds the same instance
-			assert.throws(() => conf.get('draft'), {message: /not loaded/});
-			assert.throws(() => conf.store, {message: /not loaded/});
+			assert.throws(() => conf.get('draft'), {message: /not loaded/v});
+			assert.throws(() => conf.store, {message: /not loaded/v});
 			assert.throws(() => {
 				conf.set('other', true);
-			}, {message: /not loaded/});
+			}, {message: /not loaded/v});
 			assert.throws(() => {
 				conf.clear();
-			}, {message: /not loaded/});
+			}, {message: /not loaded/v});
 
 			// A forced write and a flush from outside, as on shutdown
 			conf.writeToDisk();
@@ -1877,9 +1895,9 @@ describe('Migrations', () => {
 
 			const conf = createConf(true);
 			await assert.rejects(conf.load(), {
-				message: /Something went wrong during the migration!.*second migration failed/,
+				message: /Something went wrong during the migration!.*second migration failed/v,
 			});
-			assert.throws(() => conf.get('count'), {message: /not loaded/});
+			assert.throws(() => conf.get('count'), {message: /not loaded/v});
 			assert.strictEqual(conf.hasUnwrittenChanges, false);
 
 			// The disk has the first migration and its version, and nothing of the failed one
@@ -1918,6 +1936,7 @@ describe('Migrations', () => {
 				},
 			};
 
+			const outcomes = [];
 			for (const [name, migration] of Object.entries(failures)) {
 				const {cwd, configPath} = createStoreFile(original);
 				const conf = new Conf({
@@ -1932,10 +1951,22 @@ describe('Migrations', () => {
 					migrations: {'1.0.0': migration},
 				});
 
-				// eslint-disable-next-line no-await-in-loop
-				await assert.rejects(conf.load(), {message: /migration failed/}, name);
-				assert.deepStrictEqual(readStoreFile(configPath), original, name);
+				let message: string | undefined;
+				try {
+					// eslint-disable-next-line no-await-in-loop
+					await conf.load();
+				} catch (error) {
+					message = (error as Error).message;
+				}
+
+				outcomes.push({name, message, file: readStoreFile(configPath)});
 			}
+
+			assert.deepStrictEqual(outcomes, Object.keys(failures).map(name => ({
+				name,
+				message: 'Something went wrong during the migration! Changes applied to the store until this failed migration will be restored. migration failed',
+				file: original,
+			})));
 		});
 
 		it('async migrations - `flush()` of the migrating store fails the migration instead of waiting forever', async () => {
@@ -1953,7 +1984,7 @@ describe('Migrations', () => {
 				},
 			});
 
-			await assert.rejects(conf.load(), {message: /`flush\(\)` cannot be used inside the store's own `load\(\)`/});
+			await assert.rejects(conf.load(), {message: /`flush\(\)` cannot be used inside the store's own `load\(\)`/v});
 			assert.deepStrictEqual(readStoreFile(configPath), original);
 		});
 
@@ -2026,7 +2057,7 @@ describe('Migrations', () => {
 			// The migration is still open: the outside caller must not be let through
 			await delay(50);
 			assert.strictEqual(isOutsideLoadSettled, false);
-			assert.throws(() => conf.get('stable'), {message: /not loaded/});
+			assert.throws(() => conf.get('stable'), {message: /not loaded/v});
 
 			release.resolve();
 			await loading;
@@ -2051,11 +2082,28 @@ describe('Migrations', () => {
 			});
 
 			await assert.rejects(conf.load(), {
-				message: /Something went wrong during the migration!.*migration failed after load/,
+				message: /Something went wrong during the migration!.*migration failed after load/v,
 			});
-			assert.throws(() => conf.get('stable'), {message: /not loaded/});
+			assert.throws(() => conf.get('stable'), {message: /not loaded/v});
 			assert.strictEqual(conf.hasUnwrittenChanges, false);
 			assert.deepStrictEqual(readStoreFile(configPath), {stable: 'data'});
+		});
+
+		it('async migrations - the error of a failed migration keeps the original error as `cause`', async () => {
+			const failure = new Error('migration failed');
+			const {cwd} = createStoreFile({stable: 'data'});
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					async '1.0.0'() {
+						throw failure;
+					},
+				},
+			});
+
+			await assert.rejects(conf.load(), {cause: failure});
 		});
 
 		it('async migrations - the schema is checked after the migrations', async () => {
@@ -2089,24 +2137,24 @@ describe('Migrations', () => {
 					},
 				},
 			});
-			await assert.rejects(invalid.load(), {message: /Config schema violation/});
-			assert.throws(() => invalid.get('port'), {message: /not loaded/});
+			await assert.rejects(invalid.load(), {message: /Config schema violation/v});
+			assert.throws(() => invalid.get('port'), {message: /not loaded/v});
 		});
 
 		it('async initMigration - `load()` awaits it', async () => {
-			let finished = false;
+			let isFinished = false;
 			const conf = new Conf({
 				cwd: createTempDirectory(),
 				mode: 'async',
 				projectVersion: '1.0.0',
 				async initMigration() {
 					await delay(20);
-					finished = true;
+					isFinished = true;
 				},
 			});
 
 			await conf.load();
-			assert.strictEqual(finished, true);
+			assert.strictEqual(isFinished, true);
 		});
 
 		it('async initMigration - its changes are kept and written', async () => {
@@ -2233,9 +2281,9 @@ describe('Migrations', () => {
 
 			const conf = createConf();
 			await assert.rejects(conf.load(), {
-				message: /^Something went wrong during the migration!.*init failed$/,
+				message: /^Something went wrong during the migration!.*init failed$/v,
 			});
-			assert.throws(() => conf.get('partial'), {message: /not loaded/});
+			assert.throws(() => conf.get('partial'), {message: /not loaded/v});
 			assert.strictEqual(conf.hasUnwrittenChanges, false);
 
 			// Nothing of the failed init is on disk, and the recorded version keeps it from running again
@@ -2282,12 +2330,12 @@ describe('Migrations', () => {
 				projectVersion: '1.0.0',
 				schema: {a: {type: 'number', default: 1}},
 				async initMigration(store) {
-					store.set('a', 'not-a-number' as any);
+					store.set('a', 'not-a-number');
 				},
 			});
 
 			await assert.rejects(conf.load(), {message: 'Config schema violation: `a` must be number'});
-			assert.throws(() => conf.get('a'), {message: /not loaded/});
+			assert.throws(() => conf.get('a'), {message: /not loaded/v});
 		});
 
 		it('async initMigration - `clearInvalidConfig` clears a schema-invalid file when there are no `migrations` to fix it', async () => {
@@ -2367,7 +2415,7 @@ describe('Migrations', () => {
 			// Before `load()` a write is refused and the file stays as it was
 			assert.throws(() => {
 				conf.store = {};
-			}, {message: /not loaded/});
+			}, {message: /not loaded/v});
 			assert.deepStrictEqual(readStoreFile(conf.path), {legacy: 'value'});
 
 			await conf.load();
@@ -2403,15 +2451,26 @@ describe('Migrations', () => {
 				},
 			};
 
+			const observations = [];
 			for (const [name, write] of Object.entries(writes)) {
 				write();
 
 				// eslint-disable-next-line no-await-in-loop
 				await conf.flush();
-				assert.strictEqual(getMigrationVersion(conf), '1.0.0', `version lost after ${name}`);
-				assert.strictEqual(conf.has('__internal__'), false, `${name} exposed the internal key`);
-				assert.ok(!Object.keys(conf.store).includes('__internal__'), `${name} exposed the internal key through store`);
+				observations.push({
+					name,
+					version: getMigrationVersion(conf),
+					hasInternalKey: conf.has('__internal__'),
+					isInternalKeyInStore: Object.keys(conf.store).includes('__internal__'),
+				});
 			}
+
+			assert.deepStrictEqual(observations, Object.keys(writes).map(name => ({
+				name,
+				version: '1.0.0',
+				hasInternalKey: false,
+				isInternalKeyInStore: false,
+			})));
 
 			// Reopening re-runs nothing, so the version was never lost on the way
 			await createConf().load();

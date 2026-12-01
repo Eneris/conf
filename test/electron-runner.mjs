@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Electron runner - runs a single test function in isolation.
+ Electron runner - runs a single test function in isolation.
  */
 
 import {app} from 'electron';

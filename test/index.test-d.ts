@@ -1,4 +1,4 @@
-/* eslint-disable no-new, @typescript-eslint/naming-convention */
+/* eslint-disable no-new -- Type tests construct stores only to check their types */
 import {expectTypeOf} from 'expect-type';
 import {temporaryDirectory} from 'tempy';
 import Conf from '../source/index.js';

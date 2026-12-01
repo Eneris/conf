@@ -6,6 +6,7 @@
 		"lib": [
 			"es2024"
 		],
+		"exactOptionalPropertyTypes": false,
 		"noPropertyAccessFromIndexSignature": false,
 		"isolatedModules": true,
 		"erasableSyntaxOnly": false,
@@ -14,11 +15,7 @@
 	},
 	"include": [
 		"source",
-		"test"
-	],
-	"ts-node": {
-		"transpileOnly": true,
-		"files": true,
-		"experimentalResolver": true
-	}
+		"test",
+		"test-support"
+	]
 }

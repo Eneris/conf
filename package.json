@@ -5,11 +5,7 @@
 	"license": "MIT",
 	"repository": "sindresorhus/conf",
 	"funding": "https://github.com/sponsors/sindresorhus",
-	"author": {
-		"name": "Sindre Sorhus",
-		"email": "sindresorhus@gmail.com",
-		"url": "https://sindresorhus.com"
-	},
+	"author": "Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)",
 	"type": "module",
 	"exports": {
 		"types": "./dist/source/index.d.ts",
@@ -17,14 +13,15 @@
 	},
 	"sideEffects": false,
 	"engines": {
-		"node": ">=20"
+		"node": ">=22"
 	},
+	"packageManager": "yarn@4.18.1",
 	"scripts": {
 		"test": "xo && tsc --noEmit && tsx --test test/index.ts test/migrations.ts test/advanced-features.ts",
 		"test:electron": "node test/electron-tests.mjs",
 		"test:all": "yarn test && yarn test:electron",
 		"build": "del-cli dist && tsc",
-		"prepare": "npm run build"
+		"prepack": "yarn build"
 	},
 	"files": [
 		"dist/source"
@@ -49,34 +46,34 @@
 		"cache"
 	],
 	"dependencies": {
-		"ajv": "^8.17.1",
+		"ajv": "^8.20.0",
 		"ajv-formats": "^3.0.1",
-		"atomically": "^2.1.0",
-		"debounce-fn": "^6.0.0",
-		"dot-prop": "^10.0.0",
-		"env-paths": "^3.0.0",
-		"json-schema-typed": "^8.0.1",
-		"semver": "^7.7.3"
+		"atomically": "^2.1.1",
+		"debounce-fn": "^7.0.0",
+		"dot-prop": "^10.2.0",
+		"env-paths": "^4.0.0",
+		"json-schema-typed": "^9.0.0",
+		"semver": "^7.8.6"
 	},
 	"devDependencies": {
-		"@sindresorhus/tsconfig": "^8.1.0",
-		"@types/node": "^24.10.1",
-		"@types/semver": "^7.7.1",
-		"del": "^8.0.1",
-		"del-cli": "^7.0.0",
-		"electron": ">=39.2.5",
-		"expect-type": "^1.2.2",
-		"p-event": "^7.0.0",
-		"tempy": "^3.1.0",
-		"ts-node": "^10.9.2",
-		"tsx": "^4.20.6",
-		"typescript": "^5.9.2",
-		"xo": "^1.2.3"
+		"@sindresorhus/tsconfig": "^9.0.0",
+		"@types/node": "^26.6.11",
+		"@types/semver": "^7.8.0",
+		"del": "^9.0.1",
+		"del-cli": "^8.0.1",
+		"electron": ">=45.4.1",
+		"expect-type": "^1.4.0",
+		"p-event": "^8.0.2",
+		"tempy": "^3.2.0",
+		"tsx": "^4.23.15",
+		"typescript": "^7.0.2",
+		"xo": "^5.0.1"
 	},
 	"xo": {
 		"rules": {
 			"@typescript-eslint/ban-ts-comment": "off",
-			"unicorn/prevent-abbreviations": "off",
+			"unicorn/name-replacements": "off",
+			"unicorn/consistent-class-member-order": "off",
 			"@typescript-eslint/no-floating-promises": "off",
 			"n/prefer-global/buffer": "off",
 			"@typescript-eslint/no-restricted-types": "off"

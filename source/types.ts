@@ -9,7 +9,7 @@ export type Options<T extends Record<string, unknown>> = {
 	/**
 	Default values for the config items.
 
-	**Note:** The values in `defaults` will overwrite the `default` key in the `schema` option.
+	__Note:__ The values in `defaults` will overwrite the `default` key in the `schema` option.
 	*/
 	defaults?: Readonly<T>;
 
@@ -18,7 +18,7 @@ export type Options<T extends Record<string, unknown>> = {
 
 	This will be the [`properties`](https://json-schema.org/understanding-json-schema/reference/object.html#properties) object of the JSON schema. That is, define `schema` as an object where each key is the name of your data's property and each value is a JSON schema used to validate that property.
 
-	**Note:** The ajv dependency may cause CSP violations. See the readme FAQ: Can I use `conf` with strict Content Security Policy (CSP)?
+	__Note:__ The ajv dependency may cause CSP violations. See the readme FAQ: Can I use `conf` with strict Content Security Policy (CSP)?
 
 	@example
 	```
@@ -49,7 +49,7 @@ export type Options<T extends Record<string, unknown>> = {
 	// [Error: Config schema violation: `foo` should be number]
 	```
 
-	**Note:** The `default` value will be overwritten by the `defaults` option if set.
+	__Note:__ The `default` value will be overwritten by the `defaults` option if set.
 
 	To have `get()` return the right types, annotate the schema with `Schema<T>`:
 
@@ -121,7 +121,7 @@ export type Options<T extends Record<string, unknown>> = {
 
 	Under the hood, the JSON Schema validator [ajv](https://ajv.js.org/json-schema.html) is used to validate your config. We use [JSON Schema draft-2020-12](https://json-schema.org/draft/2020-12/release-notes) and support all validation keywords and formats.
 
-	**Note:** By default, `allErrors` and `useDefaults` are both set to `true`, but can be overridden.
+	__Note:__ By default, `allErrors` and `useDefaults` are both set to `true`, but can be overridden.
 
 	@example
 	```
@@ -412,7 +412,6 @@ export type Options<T extends Record<string, unknown>> = {
 	console.log(config.get('foo.bar.foobar'));
 	//=> '🦄'
 	```
-
 	*/
 	readonly accessPropertiesByDotNotation?: boolean;
 

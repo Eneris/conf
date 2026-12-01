@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Runner that executes each Electron test in a separate isolated instance.
+ Runner that executes each Electron test in a separate isolated instance.
  */
 
 import {spawn} from 'node:child_process';
@@ -83,5 +83,5 @@ for (const testName of tests) {
 	await runTest(testName);
 }
 
-console.log(`\\nTests: ${totalPassed} passed, ${totalFailed} failed, ${tests.length} total`);
+console.log(String.raw`\nTests: ${totalPassed} passed, ${totalFailed} failed, ${tests.length} total`);
 process.exit(totalFailed > 0 ? 1 : 0);

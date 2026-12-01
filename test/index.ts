@@ -1,4 +1,4 @@
-/* eslint-disable no-new, @typescript-eslint/no-empty-function, @typescript-eslint/naming-convention */
+/* eslint-disable no-new, @typescript-eslint/no-empty-function -- Tests construct stores only for their side effects and pass no-op callbacks */
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -9,6 +9,7 @@ import {
 	beforeEach,
 	afterEach,
 	test,
+	type TestContext,
 } from 'node:test';
 import assert from 'node:assert/strict';
 import Conf, {type Schema} from '../source/index.js';
@@ -21,26 +22,22 @@ import {
 	createNullProtoObject,
 	createExistingConfig,
 	getMigrationVersion,
-} from './_utilities.js';
+} from '../test-support/utilities.js';
 
 const fixture = '🦄';
-
-const failingTest = (title: string, fn: () => void | Promise<void>): void => {
-	test(title, async () => {
-		try {
-			await fn();
-		} catch {
-			return;
-		}
-
-		throw new Error('Expected test to fail');
-	});
-};
 
 afterEach(() => {
 	resetTrackedConfs();
 	runRegisteredCleanups();
 });
+
+const failingTest = (title: string, fn: () => void | Promise<void>): void => {
+	test(title, async (t: TestContext) => {
+		await t.assert.rejects(async () => {
+			await fn();
+		}, Error);
+	});
+};
 
 failingTest('.get() - `schema` option - default', () => {
 	const store = new Conf({
@@ -76,13 +73,13 @@ describe('Conf', () => {
 		keepAliveTimer = setInterval(() => {}, 100_000);
 	});
 
-	after(() => {
-		clearInterval(keepAliveTimer);
-	});
-
 	beforeEach(() => {
 		config = trackConf(new Conf({cwd: createTempDirectory()}));
 		configWithoutDotNotation = trackConf(new Conf({cwd: createTempDirectory(), accessPropertiesByDotNotation: false}));
+	});
+
+	after(() => {
+		clearInterval(keepAliveTimer);
 	});
 
 	it('.get()', () => {
@@ -165,29 +162,29 @@ describe('Conf', () => {
 	it('.set() - with unsupported values', () => {
 		assert.throws(() => {
 			config.set('a', () => {});
-		}, {message: /not supported by JSON/});
+		}, {message: /not supported by JSON/v});
 
 		assert.throws(() => {
 			config.set('a', Symbol('a'));
-		}, {message: /not supported by JSON/});
+		}, {message: /not supported by JSON/v});
 
 		assert.throws(() => {
 			config.set({
 				a: undefined,
 			});
-		}, {message: /not supported by JSON/});
+		}, {message: /not supported by JSON/v});
 
 		assert.throws(() => {
 			config.set({
 				a() {},
 			});
-		}, {message: /not supported by JSON/});
+		}, {message: /not supported by JSON/v});
 
 		assert.throws(() => {
 			config.set({
 				a: Symbol('a'),
 			});
-		}, {message: /not supported by JSON/});
+		}, {message: /not supported by JSON/v});
 	});
 
 	it('.set() - invalid key', () => {
@@ -236,25 +233,25 @@ describe('Conf', () => {
 		config.set('notArray', 'string value');
 		assert.throws(() => {
 			config.appendToArray('notArray', 'item');
-		}, {message: /already set to a non-array value/});
+		}, {message: /already set to a non-array value/v});
 
 		// Test with number
 		config.set('numberValue', 42);
 		assert.throws(() => {
 			config.appendToArray('numberValue', 'item');
-		}, {message: /already set to a non-array value/});
+		}, {message: /already set to a non-array value/v});
 
 		// Test with object
 		config.set('objectValue', {foo: 'bar'});
 		assert.throws(() => {
 			config.appendToArray('objectValue', 'item');
-		}, {message: /already set to a non-array value/});
+		}, {message: /already set to a non-array value/v});
 
 		// Test with nested non-array
 		config.set('nested.notArray', false);
 		assert.throws(() => {
 			config.appendToArray('nested.notArray', 'item');
-		}, {message: /already set to a non-array value/});
+		}, {message: /already set to a non-array value/v});
 	});
 
 	it('.appendToArray() - without dot notation', () => {
@@ -278,15 +275,15 @@ describe('Conf', () => {
 
 		assert.throws(() => {
 			config.appendToArray('items', () => {});
-		}, {message: /not supported by JSON/});
+		}, {message: /not supported by JSON/v});
 
 		assert.throws(() => {
 			config.appendToArray('items', Symbol('test'));
-		}, {message: /not supported by JSON/});
+		}, {message: /not supported by JSON/v});
 
 		assert.throws(() => {
 			config.appendToArray('items', undefined);
-		}, {message: /not supported by JSON/});
+		}, {message: /not supported by JSON/v});
 	});
 
 	it('.appendToArray() - change events', () => {
@@ -340,21 +337,21 @@ describe('Conf', () => {
 
 		config.merge('notDefined', {a: 1});
 
-		assert.deepEqual(config.get('notDefined'), {a: 1});
+		assert.deepStrictEqual(config.get('notDefined'), {a: 1});
 
 		assert.throws(() => {
 			config.merge('notObject', 42);
-		}, {message: /Cannot merge into non-object value at key `notObject`/});
+		}, {message: /Cannot merge into non-object value at key `notObject`/v});
 
 		config.set('alsoNotObject', 42);
 		assert.throws(() => {
 			config.merge('alsoNotObject', 42);
-		}, {message: /Cannot merge into non-object value at key `alsoNotObject`/});
+		}, {message: /Cannot merge into non-object value at key `alsoNotObject`/v});
 
 		config.set('thisIsArray', [1, 2, 3]);
 		assert.throws(() => {
 			config.merge('thisIsArray', 42);
-		}, {message: /Cannot merge into non-object value at key `thisIsArray`/});
+		}, {message: /Cannot merge into non-object value at key `thisIsArray`/v});
 	});
 
 	it('.mutate()', () => {
@@ -581,7 +578,25 @@ describe('Conf', () => {
 					bad() {}, // Invalid JSON type
 				},
 			});
-		}, {message: /Invalid defaults/});
+		}, {message: /Invalid defaults/v});
+	});
+
+	it('invalid `defaults` - the error keeps the original error as `cause`', () => {
+		let thrown: unknown;
+		try {
+			new Conf({
+				cwd: createTempDirectory(),
+				defaults: {
+					bad() {}, // Invalid JSON type
+				},
+			});
+		} catch (error) {
+			thrown = error;
+		}
+
+		assert.ok(thrown instanceof TypeError);
+		assert.ok(thrown.cause instanceof Error);
+		assert.strictEqual(thrown.message, `Invalid defaults: ${thrown.cause.message}`);
 	});
 
 	it('.size', () => {
@@ -636,7 +651,8 @@ describe('Conf', () => {
 		const conf = new Conf({projectSuffix, projectName});
 		const configPathSegments = conf.path.split(path.sep);
 		const configRootIndex = configPathSegments.indexOf(projectName);
-		assert.ok(configRootIndex !== -1 && configRootIndex < configPathSegments.length);
+		assert.notStrictEqual(configRootIndex, -1);
+		assert.ok(configRootIndex < configPathSegments.length);
 	});
 
 	it('with `projectSuffix` option set to non-empty string', () => {
@@ -646,7 +662,8 @@ describe('Conf', () => {
 		const configPathSegments = conf.path.split(path.sep);
 		const expectedRootName = `${projectName}-${projectSuffix}`;
 		const configRootIndex = configPathSegments.indexOf(expectedRootName);
-		assert.ok(configRootIndex !== -1 && configRootIndex < configPathSegments.length);
+		assert.notStrictEqual(configRootIndex, -1);
+		assert.ok(configRootIndex < configPathSegments.length);
 	});
 
 	it('`fileExtension` option', () => {
@@ -719,9 +736,7 @@ describe('Conf', () => {
 
 		fs.rmSync(cwd, {force: true, recursive: true});
 
-		assert.doesNotThrow(() => {
-			conf.get('foo');
-		});
+		assert.strictEqual(conf.get('foo'), undefined);
 	});
 
 	it('instance is iterable', () => {
@@ -738,14 +753,12 @@ describe('Conf', () => {
 	it('`cwd` option overrides `projectName` option', () => {
 		const cwd = createTempDirectory();
 
-		assert.doesNotThrow(() => {
-			const conf: Conf = new Conf({cwd, projectName: ''});
-			assert.ok(conf.path.startsWith(cwd));
-			assert.strictEqual(conf.get('foo'), undefined);
-			conf.set('foo', fixture);
-			assert.strictEqual(conf.get('foo'), fixture);
-			fs.rmSync(conf.path, {force: true});
-		});
+		const conf: Conf = new Conf({cwd, projectName: ''});
+		assert.ok(conf.path.startsWith(cwd));
+		assert.strictEqual(conf.get('foo'), undefined);
+		conf.set('foo', fixture);
+		assert.strictEqual(conf.get('foo'), fixture);
+		fs.rmSync(conf.path, {force: true});
 	});
 
 	it('onDidChange()', () => {
@@ -868,8 +881,8 @@ describe('Conf', () => {
 
 	// See #32
 	it('doesn\'t write to disk upon instantiation if and only if the store didn\'t change', () => {
-		let exists = fs.existsSync(config.path);
-		assert.strictEqual(exists, false);
+		let isExists = fs.existsSync(config.path);
+		assert.strictEqual(isExists, false);
 
 		const conf = new Conf({
 			cwd: createTempDirectory(),
@@ -877,8 +890,8 @@ describe('Conf', () => {
 				foo: 'bar',
 			},
 		});
-		exists = fs.existsSync(conf.path);
-		assert.strictEqual(exists, true);
+		isExists = fs.existsSync(conf.path);
+		assert.strictEqual(isExists, true);
 	});
 
 	it('`clearInvalidConfig` option - invalid data', () => {
@@ -912,7 +925,7 @@ describe('Conf', () => {
 				clearInvalidConfig: false,
 				schema: {myKey: {type: 'boolean'}},
 			});
-		}, {message: /Config schema violation/});
+		}, {message: /Config schema violation/v});
 
 		// With clearInvalidConfig, should clear the invalid data and create empty config
 		const conf = new Conf({
@@ -922,6 +935,27 @@ describe('Conf', () => {
 		});
 
 		assert.deepStrictEqual(conf.store, createNullProtoObject({}));
+	});
+
+	it('`clearInvalidConfig` option - rethrows a value that is not an `Error`', () => {
+		const cwd = createTempDirectory();
+		fs.writeFileSync(path.join(cwd, 'config.json'), '{}');
+
+		const notAnError: unknown = 'not an Error';
+		let thrown: unknown;
+		try {
+			new Conf({
+				cwd,
+				clearInvalidConfig: true,
+				deserialize() {
+					throw notAnError;
+				},
+			});
+		} catch (error) {
+			thrown = error;
+		}
+
+		assert.strictEqual(thrown, notAnError);
 	});
 
 	it('migrations - fix invalid schema data', () => {
@@ -968,7 +1002,8 @@ describe('Conf', () => {
 			migrations: {
 				'2.0.0'(store) {
 					store.set('enabled', store.get('enabled') === 'yes');
-					store.set('count', Number.parseInt(store.get('count') as string, 10));
+					const count = store.get('count') as string;
+					store.set('count', Math.trunc(Number(count)));
 				},
 			},
 			schema: {enabled: {type: 'boolean'}, count: {type: 'number'}},
@@ -998,7 +1033,7 @@ describe('Conf', () => {
 					// Fix the schema violations
 					const age = store.get('age');
 					if (typeof age === 'string') {
-						store.set('age', Number.parseInt(age, 10));
+						store.set('age', Math.trunc(Number(age)));
 					}
 
 					const active = store.get('active');
@@ -1033,10 +1068,29 @@ describe('Conf', () => {
 					},
 				},
 			});
-		}, {message: /Migration failed/});
+		}, {message: /Migration failed/v});
 
 		// Original data should be preserved after rollback
 		assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), originalData);
+	});
+
+	it('migrations - the error of a failed migration keeps the original error as `cause`', () => {
+		const failure = new Error('Migration failed');
+		// A store that does not exist yet runs no migrations
+		const cwd = createTempDirectory();
+		createExistingConfig(cwd);
+
+		assert.throws(() => {
+			new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'() {
+						throw failure;
+					},
+				},
+			});
+		}, {cause: failure});
 	});
 
 	it('schema - should be an object', () => {
@@ -1062,9 +1116,8 @@ describe('Conf', () => {
 			},
 		};
 		const conf = new Conf({cwd: createTempDirectory(), schema});
-		assert.doesNotThrow(() => {
-			conf.set('foo', {bar: 1, foobar: 2});
-		});
+		conf.set('foo', {bar: 1, foobar: 2});
+		assert.deepStrictEqual(conf.get('foo'), {bar: 1, foobar: 2});
 	});
 
 	it('schema - one violation', () => {
@@ -1264,13 +1317,13 @@ describe('Conf', () => {
 	});
 
 	it('schema - validate rootSchema', () => {
+		const conf = new Conf({
+			cwd: createTempDirectory(),
+			rootSchema: {
+				additionalProperties: false,
+			},
+		});
 		assert.throws(() => {
-			const conf = new Conf({
-				cwd: createTempDirectory(),
-				rootSchema: {
-					additionalProperties: false,
-				},
-			});
 			conf.set('foo', 'bar');
 		}, {message: 'Config schema violation: `` must NOT have additional properties'});
 	});
@@ -1364,31 +1417,31 @@ describe('Conf', () => {
 		await flushing;
 	});
 
-	it('sync mode - `flush()` resolves when the write fails, keeps the change, and writes it on the next call', async t => {
+	it('sync mode - `flush()` resolves when the write fails, keeps the change, and writes it on the next call', async (t: TestContext) => {
 		const conf = new Conf({cwd: createTempDirectory(), writeTimeout: 60_000});
 		conf.set('secret', 'first-value');
 		// Waits for `writeTimeout`
 		conf.set('secret', 'second-value');
-		assert.strictEqual(conf.hasUnwrittenChanges, true);
+		t.assert.strictEqual(conf.hasUnwrittenChanges, true);
 
 		const logged = t.mock.method(console, 'error', () => {});
 		const failingWrite = t.mock.method(fs, 'mkdirSync', () => {
 			throw new Error('disk is full');
 		});
 
-		await assert.doesNotReject(conf.flush());
-		assert.strictEqual(conf.hasUnwrittenChanges, true);
-		assert.strictEqual(logged.mock.callCount(), 1);
+		await conf.flush();
+		t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+		t.assert.strictEqual(logged.mock.callCount(), 1);
 		const loggedText = logged.mock.calls[0]!.arguments.join(' ');
-		assert.ok(loggedText.includes(conf.path));
-		assert.ok(!loggedText.includes('first-value'));
-		assert.ok(!loggedText.includes('second-value'));
-		assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {secret: 'first-value'});
+		t.assert.ok(loggedText.includes(conf.path));
+		t.assert.ok(!loggedText.includes('first-value'));
+		t.assert.ok(!loggedText.includes('second-value'));
+		t.assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {secret: 'first-value'});
 
 		failingWrite.mock.restore();
 		await conf.flush();
-		assert.strictEqual(conf.hasUnwrittenChanges, false);
-		assert.strictEqual(logged.mock.callCount(), 1);
-		assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {secret: 'second-value'});
+		t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+		t.assert.strictEqual(logged.mock.callCount(), 1);
+		t.assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {secret: 'second-value'});
 	});
 });

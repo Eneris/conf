@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/naming-convention, @typescript-eslint/no-unsafe-return */
+/* eslint-disable @typescript-eslint/no-unsafe-return -- The store holds user-defined values typed `any`, which the getters return as is */
 import {isDeepStrictEqual} from 'node:util';
 import process from 'node:process';
 import fs from 'node:fs';
@@ -75,7 +75,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	readonly #options: Readonly<Partial<Options<T>>>;
 	readonly #defaultValues: Partial<T> = createPlainObject();
 	#isInMigration = false;
-	#watcher?: fs.FSWatcher;
+	#watchController?: AbortController;
 	#watchFile?: boolean;
 	#debouncedChangeHandler?: () => void;
 
@@ -108,16 +108,18 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		this.path = this.#resolvePath(options);
 
 		// In async mode the constructor does no file I/O: `load()` reads the store.
-		if (options.mode !== 'async') {
-			this.#isLoaded = true;
+		if (options.mode === 'async') {
+			return;
+		}
 
-			for (const _step of this.#initializeStore(options)) {
-				// Sync mode does not await what a migration returns.
-			}
+		this.#isLoaded = true;
 
-			if (options.watch) {
-				this._watch();
-			}
+		for (const _step of this.#initializeStore(options)) {
+			// Sync mode does not await what a migration returns.
+		}
+
+		if (options.watch) {
+			this._watch();
 		}
 	}
 
@@ -143,10 +145,12 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	*/
 	async load(): Promise<void> {
 		// The store's own `load()` (a migration or hook) works on the staged data already. Awaiting the load from there would never settle.
-		if (!this.#isLoaded && loadScope.getStore() !== this) {
-			this.#loadPromise ??= loadScope.run(this, async () => this.#load());
-			await this.#loadPromise;
+		if (this.#isLoaded || loadScope.getStore() === this) {
+			return;
 		}
+
+		this.#loadPromise ??= loadScope.run(this, async () => this.#load());
+		await this.#loadPromise;
 	}
 
 	/**
@@ -233,13 +237,13 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		}
 
 		const {store} = this;
-		return key in store ? store[key] : defaultValue;
+		return Object.hasOwn(store, key) ? store[key] : defaultValue;
 	}
 
 	/**
 	Set an item or multiple items at once.
 
-	@param {key|object} - You can use [dot-notation](https://github.com/sindresorhus/dot-prop) in a key to access nested properties. Or a hashmap of items to set at once.
+	@param key - You can use [dot-notation](https://github.com/sindresorhus/dot-prop) in a key to access nested properties. Or a hashmap of items to set at once.
 	@param value - Must be JSON serializable. Trying to set the type `undefined`, `function`, or `symbol` will result in a `TypeError`.
 	*/
 	set<Key extends keyof T>(key: Key, value?: T[Key]): void;
@@ -262,23 +266,23 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 		const {store} = this;
 
-		const set = (key: string, value?: T[Key] | T | unknown): void => {
-			checkValueType(key, value);
+		const set = (itemKey: string, itemValue?: T[Key] | T | unknown): void => {
+			checkValueType(itemKey, itemValue);
 			if (this.#options.accessPropertiesByDotNotation) {
-				setProperty(store, key, value);
+				setProperty(store, itemKey, itemValue);
 			} else {
-				if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+				if (['__proto__', 'constructor', 'prototype'].includes(itemKey)) {
 					return;
 				}
 
-				store[key as Key] = value as T[Key];
+				store[itemKey as Key] = itemValue as T[Key];
 			}
 		};
 
 		if (typeof key === 'object') {
 			const object = key;
-			for (const [key, value] of Object.entries(object)) {
-				set(key, value);
+			for (const [entryKey, entryValue] of Object.entries(object)) {
+				set(entryKey, entryValue);
 			}
 		} else {
 			set(key, value);
@@ -295,11 +299,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	has<Key extends keyof T>(key: Key): boolean;
 	has<Key extends DotNotationKeyOf<T>>(key: Key): boolean;
 	has(key: string): boolean {
-		if (this.#options.accessPropertiesByDotNotation) {
-			return hasProperty(this.store, key);
-		}
-
-		return key in this.store;
+		return this.#options.accessPropertiesByDotNotation ? hasProperty(this.store, key) : Object.hasOwn(this.store, key);
 	}
 
 	/**
@@ -332,7 +332,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		checkValueType(key, value);
 		const array = this.#options.accessPropertiesByDotNotation
 			? this._get(key, [])
-			: (key in this.store ? this.store[key] as unknown : []);
+			: (Object.hasOwn(this.store, key) ? this.store[key] as unknown : []);
 
 		if (!Array.isArray(array)) {
 			throw new TypeError(`The key \`${key}\` is already set to a non-array value`);
@@ -361,7 +361,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	/**
 	Merge an object into the item at `key`
 	@throws {TypeError} when the current value at `key` or the `value` to merge is not an object.
-	@param {key} - You can use [dot-notation](https://github.com/sindresorhus/dot-prop) in a key to access nested properties.
+	@param key - You can use [dot-notation](https://github.com/sindresorhus/dot-prop) in a key to access nested properties.
 	@param value - Must be JSON serializable. Trying to set the type `undefined`, `function`, or `symbol` will result in a `TypeError`.
 	*/
 	merge<Key extends keyof T>(key: Key, value?: T[Key]): void;
@@ -371,12 +371,12 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	merge<Key extends keyof T>(key: string, value?: unknown): void {
 		const current = this.get(key) ?? {};
 
-		if (!current || Array.isArray(current) || typeof current !== 'object') {
-			throw new TypeError(`Cannot merge into non-object value at key \`${String(key)}\``);
+		if (current === null || typeof current !== 'object' || Array.isArray(current)) {
+			throw new TypeError(`Cannot merge into non-object value at key \`${key}\``);
 		}
 
-		if (!value || Array.isArray(value) || typeof value !== 'object') {
-			throw new TypeError(`Cannot merge non-object value into key \`${String(key)}\``);
+		if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+			throw new TypeError(`Cannot merge non-object value into key \`${key}\``);
 		}
 
 		this.set(key, cloneWithNullProto({...current, ...value}));
@@ -435,13 +435,13 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	clear(): void {
 		const newStore = createPlainObject<T>();
 
-		for (const key of Object.keys(this.#defaultValues)) {
-			if (isExist(this.#defaultValues[key])) {
+		for (const [key, value] of Object.entries(this.#defaultValues)) {
+			if (isExist(value)) {
 				// No need to validate - defaults are already validated in #applyDefaultValues
 				if (this.#options.accessPropertiesByDotNotation) {
-					setProperty(newStore as Record<string, any>, key, this.#defaultValues[key]);
+					setProperty(newStore as Record<string, any>, key, value);
 				} else {
-					(newStore as any)[key] = this.#defaultValues[key];
+					(newStore as Record<string, unknown>)[key] = value;
 				}
 			}
 		}
@@ -581,11 +581,10 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		}
 	}
 
-	async setAtomicChangeLock(waitForPrevious = true): Promise<PromiseWithResolvers<void>> {
+	async setAtomicChangeLock(shouldWaitForPrevious = true): Promise<PromiseWithResolvers<void>> {
 		if (!this.#atomicChangeLock) {
 			const value = Promise.withResolvers<void>();
 
-			// eslint-disable-next-line promise/prefer-await-to-then -- makes no sense here
 			value.promise.finally(() => {
 				this.#atomicChangeLock = undefined;
 				this.triggerChangeEvent();
@@ -596,7 +595,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			return this.#atomicChangeLock;
 		}
 
-		if (!waitForPrevious) {
+		if (!shouldWaitForPrevious) {
 			return this.#atomicChangeLock;
 		}
 
@@ -618,11 +617,9 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	/**
 	Close the file watcher if one exists. This is useful in tests to prevent the process from hanging.
 	*/
-	_closeWatcher(): void {
-		if (this.#watcher) {
-			this.#watcher.close();
-			this.#watcher = undefined;
-		}
+	public _closeWatcher(): void {
+		this.#watchController?.abort();
+		this.#watchController = undefined;
 
 		if (this.#watchFile) {
 			fs.unwatchFile(this.path);
@@ -666,7 +663,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 		// Temporary workaround for Conf being packaged in a Ubuntu Snap app.
 		// See https://github.com/sindresorhus/conf/pull/82
-		if (process.env.SNAP) {
+		if (process.env.SNAP !== undefined && process.env.SNAP !== '') {
 			fs.writeFileSync(this.path, data, {mode: this.#options.configFileMode});
 		} else {
 			try {
@@ -675,7 +672,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 				// Fix for https://github.com/sindresorhus/electron-store/issues/106
 				// Sometimes on Windows, we will get an EXDEV error when atomic writing
 				// (even though to the same directory), so we fall back to non atomic write
-				if ((error as any)?.code === 'EXDEV') {
+				if ((error as NodeJS.ErrnoException)?.code === 'EXDEV') {
 					fs.writeFileSync(this.path, data, {mode: this.#options.configFileMode});
 					return;
 				}
@@ -689,13 +686,13 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	private async _writeFile(data: string | Buffer): Promise<void> {
 		await fs.promises.mkdir(path.dirname(this.path), {recursive: true});
 
-		if (process.env.SNAP) {
+		if (process.env.SNAP !== undefined && process.env.SNAP !== '') {
 			await fs.promises.writeFile(this.path, data, {mode: this.#options.configFileMode});
 		} else {
 			try {
 				await atomicWriteFile(this.path, data, {mode: this.#options.configFileMode});
 			} catch (error: unknown) {
-				if ((error as any)?.code === 'EXDEV') {
+				if ((error as NodeJS.ErrnoException)?.code === 'EXDEV') {
 					await fs.promises.writeFile(this.path, data, {mode: this.#options.configFileMode});
 					return;
 				}
@@ -769,8 +766,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			return;
 		}
 
-		const valid = this.#validator(data);
-		if (valid || !this.#validator.errors) {
+		const isValid = this.#validator(data);
+		if (isValid || !this.#validator.errors) {
 			return;
 		}
 
@@ -792,7 +789,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			this._setCacheFromFile(fs.readFileSync(this.path).toString(), !(this.#isInMigration && this.#options.migrations));
 			this.#isNewStore = false;
 		} catch (error: unknown) {
-			if ((error as any)?.code === 'ENOENT') {
+			if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
 				this.#isNewStore = true;
 				this._ensureDirectory();
 			} else if (!this._shouldClearInvalidConfig(error)) {
@@ -814,7 +811,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			this._setCacheFromFile(dataString, !migrations);
 			this.#isNewStore = false;
 		} catch (error: unknown) {
-			if ((error as any)?.code === 'ENOENT') {
+			if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
 				this.#isNewStore = true;
 				await fs.promises.mkdir(path.dirname(this.path), {recursive: true});
 			} else if (!this._shouldClearInvalidConfig(error)) {
@@ -825,10 +822,10 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		}
 	}
 
-	private _setCacheFromFile(dataString: string, validate: boolean): void {
+	private _setCacheFromFile(dataString: string, shouldValidate: boolean): void {
 		const deserializedData = this._deserialize(dataString);
 
-		if (validate) {
+		if (shouldValidate) {
 			this._validate(deserializedData);
 		}
 
@@ -839,7 +836,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 	// The `clearInvalidConfig` option: a JSON parsing error or a schema validation error means an empty store
 	private _shouldClearInvalidConfig(error: unknown): boolean {
-		const errorInstance = error as Error;
+		const errorInstance = error as Partial<Error>;
 
 		return Boolean(this.#options.clearInvalidConfig)
 			&& (errorInstance.name === 'SyntaxError' || Boolean(errorInstance.message?.startsWith('Config schema violation:')));
@@ -872,24 +869,29 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	private _startWriteTimeout() {
 		this._cancelWriteTimeout();
 
-		if (this.#options?.writeTimeout) {
+		const hasWriteTimeout = Boolean(this.#options?.writeTimeout);
+		if (hasWriteTimeout) {
 			this.#writeTimer = setTimeout(() => {
 				this.#writeTimer = undefined;
 
-				if (this.#writePending) {
-					this.#writePending = false;
-					this.writeToDisk();
+				if (!this.#writePending) {
+					return;
 				}
+
+				this.#writePending = false;
+				this.writeToDisk();
 			}, this.#options.writeTimeout);
 		}
 	}
 
 	private _cancelWriteTimeout() {
-		if (this.#writeTimer) {
-			clearTimeout(this.#writeTimer);
-			this.#writeTimer = undefined;
-			this.#writePending = false;
+		if (!this.#writeTimer) {
+			return;
 		}
+
+		clearTimeout(this.#writeTimer);
+		this.#writeTimer = undefined;
+		this.#writePending = false;
 	}
 
 	private _watch(): void {
@@ -899,7 +901,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			this._write(createPlainObject<T>());
 		}
 
-		// Use fs.watch on Windows and macOS, fs.watchFile on Linux for better reliability
+		// Use fs.promises.watch on Windows and macOS, fs.watchFile on Linux for better reliability
 		if (process.platform === 'win32' || process.platform === 'darwin') {
 			this.#debouncedChangeHandler ??= debounceFn(() => {
 				this.clearCache();
@@ -910,15 +912,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			const directory = path.dirname(this.path);
 			const basename = path.basename(this.path);
 
-			this.#watcher = fs.watch(directory, {persistent: false, encoding: 'utf8'}, (_eventType, filename) => {
-				if (filename && filename !== basename) {
-					return;
-				}
-
-				if (typeof this.#debouncedChangeHandler === 'function') {
-					this.#debouncedChangeHandler();
-				}
-			});
+			this.#watchController = new AbortController();
+			void this.#consumeDirectoryChanges(fs.promises.watch(directory, {persistent: false, encoding: 'utf8', signal: this.#watchController.signal}), basename);
 		} else {
 			// Fs.watchFile is used on Linux for better cross-platform reliability
 			this.#debouncedChangeHandler ??= debounceFn(() => {
@@ -932,6 +927,18 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 				}
 			});
 			this.#watchFile = true;
+		}
+	}
+
+	async #consumeDirectoryChanges(changes: AsyncIterable<fs.promises.FileChangeInfo<string>>, basename: string): Promise<void> {
+		try {
+			for await (const {filename} of changes) {
+				if ([null, '', basename].includes(filename)) {
+					this.#debouncedChangeHandler?.();
+				}
+			}
+		} catch {
+			// The iterator ends with an `AbortError` on `_closeWatcher()`, or with an OS error when the watcher fails; either way watching is over.
 		}
 	}
 
@@ -992,7 +999,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			this.store = storeBackup;
 
 			const errorMessage = error instanceof Error ? error.message : String(error);
-			throw new Error(`Something went wrong during the migration! Changes applied to the store until this failed migration will be restored. ${errorMessage}`);
+			throw new Error(`Something went wrong during the migration! Changes applied to the store until this failed migration will be restored. ${errorMessage}`, {cause: error});
 		}
 	}
 
@@ -1001,24 +1008,16 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			return this._isReservedKeyPath(key);
 		}
 
-		if (!key || typeof key !== 'object') {
-			return false;
-		}
-
-		return this._objectContainsReservedKey(key);
+		return key === null || typeof key !== 'object' ? false : this._objectContainsReservedKey(key);
 	}
 
 	private _objectContainsReservedKey(value: unknown): boolean {
-		if (!value || typeof value !== 'object') {
+		if (value === null || typeof value !== 'object') {
 			return false;
 		}
 
 		for (const [candidateKey, candidateValue] of Object.entries(value)) {
-			if (this._isReservedKeyPath(candidateKey)) {
-				return true;
-			}
-
-			if (this._objectContainsReservedKey(candidateValue)) {
+			if (this._isReservedKeyPath(candidateKey) || this._objectContainsReservedKey(candidateValue)) {
 				return true;
 			}
 		}
@@ -1035,27 +1034,15 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	}
 
 	private _shouldPerformMigration(candidateVersion: string, previousMigratedVersion: string, versionToMigrate: string): boolean {
-		if (!previousMigratedVersion) {
+		if (previousMigratedVersion === '') {
 			return false;
 		}
 
 		if (this._isVersionInRangeFormat(candidateVersion)) {
-			if (previousMigratedVersion !== '0.0.0' && semver.satisfies(previousMigratedVersion, candidateVersion)) {
-				return false;
-			}
-
-			return semver.satisfies(versionToMigrate, candidateVersion);
+			return previousMigratedVersion !== '0.0.0' && semver.satisfies(previousMigratedVersion, candidateVersion) ? false : semver.satisfies(versionToMigrate, candidateVersion);
 		}
 
-		if (semver.lte(candidateVersion, previousMigratedVersion)) {
-			return false;
-		}
-
-		if (semver.gt(candidateVersion, versionToMigrate)) {
-			return false;
-		}
-
-		return true;
+		return !(semver.lte(candidateVersion, previousMigratedVersion) || semver.gt(candidateVersion, versionToMigrate));
 	}
 
 	private _get<Key extends keyof T>(key: Key): T[Key] | undefined;
@@ -1072,11 +1059,11 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	}
 
 	/**
-	 * Timestamp of the last successful update of this instance's configuration.
-	 *
-	 * This value is refreshed whenever the underlying store is written or
-	 * updated (for example, after persisting configuration changes to disk).
-	 */
+	Timestamp of the last successful update of this instance's configuration.
+
+	This value is refreshed whenever the underlying store is written or
+	updated (for example, after persisting configuration changes to disk).
+	*/
 	get lastUpdate() {
 		return this.#lastUpdate;
 	}
@@ -1099,8 +1086,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			throw new Error('The `watch` option is not supported in async mode.');
 		}
 
-		if (!options.cwd) {
-			if (!options.projectName) {
+		if (options.cwd === undefined || options.cwd === '') {
+			if (options.projectName === undefined || options.projectName === '') {
 				throw new Error('Please specify the `projectName` option.');
 			}
 
@@ -1108,7 +1095,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		}
 
 		if (typeof options.fileExtension === 'string') {
-			options.fileExtension = options.fileExtension.replace(/^\.+/, '');
+			options.fileExtension = options.fileExtension.replace(/^\.+/v, '');
 		}
 
 		return options;
@@ -1151,11 +1138,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	#captureSchemaDefaults(schemaConfig: Schema<T> | undefined): void {
 		const schemaEntries = Object.entries(schemaConfig ?? {}) as Array<[keyof T, JSONSchema | undefined]>;
 		for (const [key, schemaDefinition] of schemaEntries) {
-			if (!schemaDefinition || typeof schemaDefinition !== 'object') {
-				continue;
-			}
-
-			if (!Object.hasOwn(schemaDefinition, 'default')) {
+			if (schemaDefinition === null || typeof schemaDefinition !== 'object' || !Object.hasOwn(schemaDefinition, 'default')) {
 				continue;
 			}
 
@@ -1169,17 +1152,19 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	}
 
 	#applyDefaultValues(options: Partial<Options<T>>): void {
-		if (options.defaults) {
-			// Validate defaults by attempting to structuredClone them
-			// This will throw if they contain invalid types like functions
-			try {
-				structuredClone(options.defaults);
-			} catch (error) {
-				throw new TypeError(`Invalid defaults: ${(error as Error).message}`);
-			}
-
-			Object.assign(this.#defaultValues, options.defaults);
+		if (!options.defaults) {
+			return;
 		}
+
+		// Validate defaults by attempting to structuredClone them
+		// This will throw if they contain invalid types like functions
+		try {
+			structuredClone(options.defaults);
+		} catch (error) {
+			throw new TypeError(`Invalid defaults: ${(error as Error).message}`, {cause: error});
+		}
+
+		Object.assign(this.#defaultValues, options.defaults);
 	}
 
 	#configureSerialization(options: Partial<Options<T>>): void {
@@ -1188,7 +1173,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 	#resolvePath(options: Partial<Options<T>>): string {
 		const normalizedFileExtension = typeof options.fileExtension === 'string' ? options.fileExtension : undefined;
-		const fileExtension = normalizedFileExtension ? `.${normalizedFileExtension}` : '';
+		const fileExtension = normalizedFileExtension !== undefined && normalizedFileExtension !== '' ? `.${normalizedFileExtension}` : '';
 		return path.resolve(options.cwd!, `${options.configName ?? 'config'}${fileExtension}`);
 	}
 
@@ -1204,7 +1189,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		const storeWithDefaults = Object.assign(createPlainObject(), this.#defaultValues, fileStore);
 		this._validate(storeWithDefaults);
 		try {
-			assert.deepEqual(fileStore, storeWithDefaults);
+			assert.deepStrictEqual(fileStore, storeWithDefaults);
 		} catch {
 			this.store = storeWithDefaults;
 		}
@@ -1212,7 +1197,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 	* #runMigrations(options: Partial<Options<T>>): Generator<unknown, void, undefined> {
 		const {migrations, initMigration, projectVersion} = options;
-		if (!projectVersion) {
+		if (projectVersion === undefined || projectVersion === '') {
 			throw new Error('Please specify the `projectVersion` option.');
 		}
 
@@ -1221,7 +1206,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			const fileStore = this.store;
 			const storeWithDefaults = Object.assign(createPlainObject(), this.#defaultValues, fileStore);
 			try {
-				assert.deepEqual(fileStore, storeWithDefaults);
+				assert.deepStrictEqual(fileStore, storeWithDefaults);
 			} catch {
 				// Through the setter, so the internal key the getter left out is kept
 				this.store = storeWithDefaults;

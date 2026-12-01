@@ -1,8 +1,14 @@
-/* eslint-disable no-new, @typescript-eslint/naming-convention, @typescript-eslint/no-empty-function */
+/* eslint-disable no-new, @typescript-eslint/no-empty-function -- Tests construct stores only for their side effects and pass no-op callbacks */
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import {describe, it} from 'node:test';
+import {
+	describe,
+	it,
+	beforeEach,
+	afterEach,
+	type TestContext,
+} from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout} from 'node:timers/promises';
 import {inspect} from 'node:util';
@@ -17,7 +23,52 @@ import {
 	getMigrationVersion,
 	createNullProtoObject,
 	until,
-} from './_utilities.js';
+} from '../test-support/utilities.js';
+
+// What `fs.promises.watch` returns when the OS watcher breaks: it reports the given events, then fails with the given error
+const brokenWatcher = (events: Array<fs.promises.FileChangeInfo<string>>, error: Error): AsyncIterable<fs.promises.FileChangeInfo<string>> => ({
+	[Symbol.asyncIterator]() {
+		let index = 0;
+
+		return {
+			async next() {
+				const event = events[index++];
+
+				if (event === undefined) {
+					throw error;
+				}
+
+				return {value: event, done: false};
+			},
+		};
+	},
+});
+
+// `fs.promises.watch` is used on macOS and Windows only; Linux uses `fs.watchFile`
+const isDirectoryWatcherUsed = process.platform === 'darwin' || process.platform === 'win32';
+
+// Records the errors that no code handled, which would crash the app
+const collectCrashes = () => {
+	const reported: string[] = [];
+	const onUnhandledRejection = (reason: unknown) => {
+		reported.push(`unhandledRejection: ${String(reason)}`);
+	};
+
+	const onUncaughtException = (error: Error) => {
+		reported.push(`uncaughtException: ${error.message}`);
+	};
+
+	process.on('unhandledRejection', onUnhandledRejection);
+	process.on('uncaughtException', onUncaughtException);
+
+	return {
+		reported,
+		stop() {
+			process.off('unhandledRejection', onUnhandledRejection);
+			process.off('uncaughtException', onUncaughtException);
+		},
+	};
+};
 
 describe('Advanced Features', () => {
 	it('migrations - schema-driven data coercion', () => {
@@ -82,10 +133,10 @@ describe('Advanced Features', () => {
 					},
 				},
 			});
-		});
+		}, {message: /Intentional failure/v});
 
 		// Original data structure should be preserved
-		assert.ok(conf.get('initial'));
+		assert.strictEqual(conf.get('initial'), true);
 		assert.strictEqual(getMigrationVersion(conf), '1.0.0');
 	});
 
@@ -110,7 +161,7 @@ describe('Advanced Features', () => {
 		assertions.migrationStatePreserved(conf, '1.0.0');
 
 		// Migration re-run test is complex - just verify internal state preservation works
-		assert.ok(getMigrationVersion(conf) !== undefined);
+		assert.notStrictEqual(getMigrationVersion(conf), undefined);
 	});
 
 	it('migrations - dot notation edge cases', () => {
@@ -137,7 +188,7 @@ describe('Advanced Features', () => {
 	});
 
 	it('`watch` option watches for config file changes by another process', async () => {
-		if (process.env.CI) {
+		if (process.env.CI !== undefined && process.env.CI !== '') {
 			// Skip file watcher tests in CI - file system events may not work reliably
 			return;
 		}
@@ -171,7 +222,7 @@ describe('Advanced Features', () => {
 	});
 
 	it('`watch` option watches for config file changes by file write', async () => {
-		if (process.env.CI) {
+		if (process.env.CI !== undefined && process.env.CI !== '') {
 			// Skip file watcher tests in CI - file system events may not work reliably
 			return;
 		}
@@ -203,7 +254,7 @@ describe('Advanced Features', () => {
 	});
 
 	it('`watch` option detects encrypted changes', async () => {
-		if (process.env.CI) {
+		if (process.env.CI !== undefined && process.env.CI !== '') {
 			// Skip file watcher tests in CI - file system events may not work reliably
 			return;
 		}
@@ -226,6 +277,112 @@ describe('Advanced Features', () => {
 
 		conf._closeWatcher();
 		writer._closeWatcher();
+	});
+
+	it('`watch` stops reporting changes after `_closeWatcher()`', async () => {
+		if (process.env.CI !== undefined && process.env.CI !== '') {
+			// Skip file watcher tests in CI - file system events may not work reliably
+			return;
+		}
+
+		const conf = new Conf({cwd: createTempDirectory(), watch: true});
+		// The watcher reports the constructor's own write about 100 ms later
+		await setTimeout(200);
+
+		let changes = 0;
+		conf.events.addEventListener('change', () => {
+			changes++;
+		});
+
+		conf._closeWatcher();
+		fs.writeFileSync(conf.path, JSON.stringify({foo: 'x'}));
+		await setTimeout(500);
+
+		assert.strictEqual(changes, 0);
+	});
+
+	it('`watch` option - a watcher that fails to start does not fail the constructor', async (t: TestContext) => {
+		if (!isDirectoryWatcherUsed) {
+			return;
+		}
+
+		const watch = t.mock.method(fs.promises, 'watch', () => brokenWatcher([], new Error('EMFILE: too many open files, watch')));
+		const crashes = collectCrashes();
+
+		try {
+			const conf = new Conf({cwd: createTempDirectory(), watch: true});
+			await setTimeout(50);
+
+			conf.set('foo', 'bar');
+			t.assert.strictEqual(conf.get('foo'), 'bar');
+			t.assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {foo: 'bar'});
+			conf._closeWatcher();
+		} finally {
+			crashes.stop();
+		}
+
+		t.assert.strictEqual(watch.mock.callCount(), 1);
+		t.assert.deepStrictEqual(crashes.reported, []);
+	});
+
+	it('`watch` option - a watcher error after the start stops the watching quietly', async (t: TestContext) => {
+		if (!isDirectoryWatcherUsed) {
+			return;
+		}
+
+		const crashes = collectCrashes();
+		const cwd = createTempDirectory();
+		const watch = t.mock.method(fs.promises, 'watch', () => brokenWatcher([{eventType: 'change', filename: 'config.json'}], new Error('EIO: i/o error, watch')));
+
+		try {
+			const conf = new Conf({cwd, watch: true});
+			let changes = 0;
+			conf.events.addEventListener('change', () => {
+				changes++;
+			});
+
+			// The event the watcher reported before it failed is still handled, after the 100 ms debounce
+			await setTimeout(300);
+			t.assert.strictEqual(changes, 1);
+
+			// The store keeps working without the watcher, and the failed watcher is not restarted
+			conf.set('foo', 'bar');
+			t.assert.strictEqual(conf.get('foo'), 'bar');
+			t.assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {foo: 'bar'});
+			conf._closeWatcher();
+		} finally {
+			crashes.stop();
+		}
+
+		t.assert.strictEqual(watch.mock.callCount(), 1);
+		t.assert.deepStrictEqual(crashes.reported, []);
+	});
+
+	it('`watch` option - deleting the watched directory does not crash and the store can write again', async (t: TestContext) => {
+		if (process.env.CI !== undefined && process.env.CI !== '') {
+			// Skip file watcher tests in CI - file system events may not work reliably
+			return;
+		}
+
+		const crashes = collectCrashes();
+		const cwd = createTempDirectory();
+
+		try {
+			const conf = new Conf({cwd, watch: true});
+			await setTimeout(200);
+
+			fs.rmSync(cwd, {recursive: true, force: true});
+			await setTimeout(300);
+
+			conf.set('foo', 'bar');
+			t.assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {foo: 'bar'});
+			await setTimeout(300);
+			conf._closeWatcher();
+		} finally {
+			crashes.stop();
+		}
+
+		t.assert.deepStrictEqual(crashes.reported, []);
 	});
 
 	it('`rootSchema` accepts root keywords without root `properties`', () => {
@@ -264,7 +421,7 @@ describe('Advanced Features', () => {
 	});
 
 	it('.runAtomicChange()', async () => {
-		if (process.env.CI) {
+		if (process.env.CI !== undefined && process.env.CI !== '') {
 			// Skip file watcher tests in CI - file system events may not work reliably
 			return;
 		}
@@ -291,7 +448,7 @@ describe('Advanced Features', () => {
 	});
 
 	it('.setAtomicChangeLock()', async () => {
-		if (process.env.CI) {
+		if (process.env.CI !== undefined && process.env.CI !== '') {
 			// Skip file watcher tests in CI - file system events may not work reliably
 			return;
 		}
@@ -320,7 +477,7 @@ describe('Advanced Features', () => {
 	});
 
 	it('.setAtomicChangeLock() with existing lock', async () => {
-		if (process.env.CI) {
+		if (process.env.CI !== undefined && process.env.CI !== '') {
 			// Skip file watcher tests in CI - file system events may not work reliably
 			return;
 		}
@@ -435,7 +592,7 @@ describe('Advanced Features', () => {
 			await assert.rejects(corrupt.load(), {name: 'SyntaxError'});
 		});
 
-		it('does no synchronous file I/O', async t => {
+		it('does no synchronous file I/O', async (t: TestContext) => {
 			const cwd = createTempDirectory();
 			const syncCalls = (['readFileSync', 'writeFileSync', 'mkdirSync', 'existsSync'] as const)
 				.map(name => t.mock.method(fs, name));
@@ -448,15 +605,15 @@ describe('Advanced Features', () => {
 			await conf.load();
 			conf.set('baz', 1);
 			await conf.flush();
-			assert.strictEqual(callsBelow(asyncCwd).length, 0);
+			t.assert.strictEqual(callsBelow(asyncCwd).length, 0);
 
 			// The same in sync mode, to show that the spies see the store's calls
 			const syncCwd = path.join(cwd, 'sync');
 			new Conf({cwd: syncCwd, defaults: {foo: 'bar'}});
-			assert.ok(callsBelow(syncCwd).length > 0);
+			t.assert.ok(callsBelow(syncCwd).length > 0);
 
 			t.mock.restoreAll();
-			assert.deepStrictEqual(readPlainFile(conf.path), {foo: 'bar', baz: 1});
+			t.assert.deepStrictEqual(readPlainFile(conf.path), {foo: 'bar', baz: 1});
 		});
 
 		it('refuses every access until `load()` has finished', async () => {
@@ -511,10 +668,18 @@ describe('Advanced Features', () => {
 				() => conf.onDidChange('foo', () => {}),
 				() => conf.onDidAnyChange(() => {}),
 			];
+			const notLoaded = 'The store is not loaded yet. Await `load()` before you use it.';
 			const assertAllRefused = (): void => {
-				for (const access of accesses) {
-					assert.throws(access, {message: /not loaded/});
-				}
+				const refusals = accesses.map(access => {
+					try {
+						access();
+					} catch (error) {
+						return (error as Error).message;
+					}
+
+					return 'not refused';
+				});
+				assert.deepStrictEqual(refusals, accesses.map(() => notLoaded));
 			};
 
 			assertAllRefused();
@@ -599,48 +764,48 @@ describe('Advanced Features', () => {
 			assert.deepStrictEqual(readEncodedFile(conf.path), {value: 'C'});
 		});
 
-		it('stays dirty when the latest write fails, and a later `flush()` retries it', async t => {
+		it('stays dirty when the latest write fails, and a later `flush()` retries it', async (t: TestContext) => {
 			const logged = t.mock.method(console, 'error', () => {});
 			const held = createHeldEncryption();
 			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption});
 			await conf.load();
-			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
 
 			conf.set('secret', 'first-value');
 			conf.set('secret', 'second-value');
-			assert.strictEqual(conf.hasUnwrittenChanges, true);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
 
 			// The older write succeeds: still dirty, because of the newer change
 			held.calls[0]!.release();
 			await until(() => held.calls.length === 2);
-			assert.strictEqual(conf.hasUnwrittenChanges, true);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
 
 			// The latest write fails: logged without the data, still dirty, the disk keeps the older data
 			held.calls[1]!.fail(new Error('encryption failed'));
 			await until(() => logged.mock.callCount() === 1);
-			assert.strictEqual(conf.hasUnwrittenChanges, true);
-			assert.deepStrictEqual(readEncodedFile(conf.path), {secret: 'first-value'});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {secret: 'first-value'});
 			const loggedText = inspect(logged.mock.calls[0]!.arguments);
-			assert.ok(loggedText.includes(conf.path));
-			assert.ok(loggedText.includes('encryption failed'));
-			assert.ok(!loggedText.includes('first-value'));
-			assert.ok(!loggedText.includes('second-value'));
+			t.assert.ok(loggedText.includes(conf.path));
+			t.assert.ok(loggedText.includes('encryption failed'));
+			t.assert.ok(!loggedText.includes('first-value'));
+			t.assert.ok(!loggedText.includes('second-value'));
 
 			// `flush()` retries once. When that fails too, it resolves and leaves the store dirty.
 			const flushing = conf.flush();
 			await until(() => held.calls.length === 3);
 			held.calls[2]!.fail(new Error('encryption failed again'));
 			await flushing;
-			assert.strictEqual(held.calls.length, 3);
-			assert.strictEqual(conf.hasUnwrittenChanges, true);
-			assert.strictEqual(logged.mock.callCount(), 2);
+			t.assert.strictEqual(held.calls.length, 3);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+			t.assert.strictEqual(logged.mock.callCount(), 2);
 
 			// The next retry succeeds
 			held.releaseAll();
 			await conf.flush();
-			assert.strictEqual(held.calls.length, 4);
-			assert.strictEqual(conf.hasUnwrittenChanges, false);
-			assert.deepStrictEqual(readEncodedFile(conf.path), {secret: 'second-value'});
+			t.assert.strictEqual(held.calls.length, 4);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {secret: 'second-value'});
 		});
 
 		it('`flush()` also waits for a change made while it waits', async () => {
@@ -659,24 +824,24 @@ describe('Advanced Features', () => {
 			assert.deepStrictEqual(readEncodedFile(conf.path), {value: 'B'});
 		});
 
-		it('a failed write of the loaded data does not fail `load()`', async t => {
+		it('a failed write of the loaded data does not fail `load()`', async (t: TestContext) => {
 			const logged = t.mock.method(console, 'error', () => {});
 			const held = createHeldEncryption();
 			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, defaults: {foo: 'bar'}});
 
 			// The defaults have to be written, and that write fails
 			await conf.load();
-			assert.strictEqual(held.calls.length, 1);
+			t.assert.strictEqual(held.calls.length, 1);
 			held.calls[0]!.fail(new Error('encryption failed'));
 			await until(() => logged.mock.callCount() === 1);
 
-			assert.strictEqual(conf.get('foo'), 'bar');
-			assert.strictEqual(conf.hasUnwrittenChanges, true);
-			assert.strictEqual(fs.existsSync(conf.path), false);
+			t.assert.strictEqual(conf.get('foo'), 'bar');
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+			t.assert.strictEqual(fs.existsSync(conf.path), false);
 
 			held.releaseAll();
 			await conf.flush();
-			assert.deepStrictEqual(readEncodedFile(conf.path), {foo: 'bar'});
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {foo: 'bar'});
 		});
 
 		it('a clean `flush()` writes nothing', async () => {
@@ -763,7 +928,7 @@ describe('Advanced Features', () => {
 		it('`encryption` turns on async mode, even with `mode: \'sync\'`, and no plaintext reaches the disk', async () => {
 			const held = createHeldEncryption();
 			const conf = new Conf({cwd: createTempDirectory(), mode: 'sync', encryption: held.encryption});
-			assert.throws(() => conf.get('password'), {message: /not loaded/});
+			assert.throws(() => conf.get('password'), {message: /not loaded/v});
 
 			await conf.load();
 			conf.set('password', 'hunter2');
@@ -795,8 +960,9 @@ describe('Advanced Features', () => {
 			});
 
 			await assert.rejects(conf.load(), {message: 'cannot decrypt'});
+			assert.strictEqual(fs.readFileSync(configPath, 'utf8'), 'not decryptable');
 			await assert.rejects(conf.load(), {message: 'cannot decrypt'});
-			assert.throws(() => conf.get('foo'), {message: /not loaded/});
+			assert.throws(() => conf.get('foo'), {message: /not loaded/v});
 
 			await conf.flush();
 			assert.strictEqual(conf.hasUnwrittenChanges, false);
@@ -852,7 +1018,7 @@ describe('Advanced Features', () => {
 			const invalidData = JSON.stringify({count: 'many'});
 			fs.writeFileSync(configPath, invalidData);
 
-			await assert.rejects(new Conf<Store>({cwd, mode: 'async', schema}).load(), {message: /Config schema violation/});
+			await assert.rejects(new Conf<Store>({cwd, mode: 'async', schema}).load(), {message: /Config schema violation/v});
 			assert.strictEqual(fs.readFileSync(configPath, 'utf8'), invalidData);
 
 			const conf = new Conf<Store>({
@@ -867,7 +1033,7 @@ describe('Advanced Features', () => {
 
 			assert.throws(() => {
 				conf.set('count', 'many');
-			}, {message: /Config schema violation/});
+			}, {message: /Config schema violation/v});
 			assert.strictEqual(conf.get('count'), 2);
 
 			await conf.flush();
@@ -907,36 +1073,49 @@ describe('Advanced Features', () => {
 			assert.strictEqual(fs.statSync(conf.path).mode & 0o777, 0o600);
 		});
 
-		it('writes without `atomically` in a Snap, as sync mode does', async t => {
+		it('writes with `atomically` outside a Snap', async (t: TestContext) => {
 			const nonAtomicWrite = t.mock.method(fs.promises, 'writeFile');
 			const conf = new Conf({cwd: createTempDirectory(), mode: 'async'});
 			await conf.load();
 
 			conf.set('foo', 'bar');
 			await conf.flush();
-			assert.strictEqual(nonAtomicWrite.mock.callCount(), 0);
+			t.assert.strictEqual(nonAtomicWrite.mock.callCount(), 0);
+		});
 
-			const {SNAP} = process.env;
-			process.env.SNAP = '/snap/conf';
+		describe('in a Snap', () => {
+			let originalSnap: string | undefined;
 
-			try {
-				conf.set('foo', 'baz');
-				await conf.flush();
-			} finally {
-				if (SNAP === undefined) {
+			beforeEach(() => {
+				originalSnap = process.env.SNAP;
+				process.env.SNAP = '/snap/conf';
+			});
+
+			afterEach(() => {
+				if (originalSnap === undefined) {
 					delete process.env.SNAP;
 				} else {
-					process.env.SNAP = SNAP;
+					process.env.SNAP = originalSnap;
 				}
-			}
+			});
 
-			assert.strictEqual(nonAtomicWrite.mock.callCount(), 1);
-			assert.deepStrictEqual(readPlainFile(conf.path), {foo: 'baz'});
+			it('writes without `atomically`, as sync mode does', async (t: TestContext) => {
+				const conf = new Conf({cwd: createTempDirectory(), mode: 'async'});
+				await conf.load();
+				conf.set('foo', 'bar');
+				await conf.flush();
+
+				const nonAtomicWrite = t.mock.method(fs.promises, 'writeFile');
+				conf.set('foo', 'baz');
+				await conf.flush();
+				t.assert.strictEqual(nonAtomicWrite.mock.callCount(), 1);
+				t.assert.deepStrictEqual(readPlainFile(conf.path), {foo: 'baz'});
+			});
 		});
 
 		it('async mode refuses the `watch` option before any file I/O', () => {
 			const cwd = path.join(createTempDirectory(), 'missing');
-			const encryption = {
+			const plainEncryption = {
 				encrypt: async (data: string) => Buffer.from(data),
 				decrypt: async (data: Buffer) => data.toString(),
 			};
@@ -947,18 +1126,18 @@ describe('Advanced Features', () => {
 
 			// `encryption` turns on async mode
 			assert.throws(() => {
-				new Conf({cwd, encryption, watch: true});
+				new Conf({cwd, encryption: plainEncryption, watch: true});
 			}, {message: 'The `watch` option is not supported in async mode.'});
 
 			assert.strictEqual(fs.existsSync(cwd), false);
 		});
 
-		it('async mode refuses `clearCache()` without reading the file', async t => {
+		it('async mode refuses `clearCache()` without reading the file', async (t: TestContext) => {
 			const cwd = createTempDirectory();
 			const conf = new Conf({cwd, mode: 'async'});
 			const refusal = {message: '`clearCache()` is not supported in async mode.'};
 
-			assert.throws(() => {
+			t.assert.throws(() => {
 				conf.clearCache();
 			}, refusal);
 
@@ -969,11 +1148,11 @@ describe('Advanced Features', () => {
 			// A change by another process is not picked up
 			fs.writeFileSync(conf.path, JSON.stringify({foo: 'changed'}));
 			const read = t.mock.method(fs, 'readFileSync');
-			assert.throws(() => {
+			t.assert.throws(() => {
 				conf.clearCache();
 			}, refusal);
-			assert.strictEqual(read.mock.callCount(), 0);
-			assert.strictEqual(conf.get('foo'), 'bar');
+			t.assert.strictEqual(read.mock.callCount(), 0);
+			t.assert.strictEqual(conf.get('foo'), 'bar');
 		});
 	});
 });
