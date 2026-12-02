@@ -24,7 +24,7 @@
 		"prepack": "yarn build"
 	},
 	"files": [
-		"dist/source"
+		"dist/source/**"
 	],
 	"keywords": [
 		"config",
