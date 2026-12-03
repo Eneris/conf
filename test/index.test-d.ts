@@ -274,12 +274,20 @@ const asyncConf = new Conf<UnicornFoo>({
 });
 
 expectTypeOf(asyncConf.load()).toEqualTypeOf<Promise<void>>();
+expectTypeOf(asyncConf.isLoaded).toEqualTypeOf<boolean>();
+expectTypeOf(asyncConf.whenLoaded).toEqualTypeOf<Promise<Conf<UnicornFoo>>>();
 expectTypeOf(asyncConf.flush()).toEqualTypeOf<Promise<void>>();
 expectTypeOf(asyncConf.writeToDisk()).toEqualTypeOf<void>();
 expectTypeOf(asyncConf.hasUnwrittenChanges).toEqualTypeOf<boolean>();
 
 // @ts-expect-error - `hasUnwrittenChanges` is read-only
 asyncConf.hasUnwrittenChanges = false;
+
+// @ts-expect-error - `isLoaded` is read-only
+asyncConf.isLoaded = true;
+
+// @ts-expect-error - `whenLoaded` is read-only
+asyncConf.whenLoaded = Promise.resolve(asyncConf);
 
 new Conf<UnicornFoo>({
 	projectName: typeTestProjectName,

@@ -55,11 +55,32 @@ const checkValueType = (key: string, value: unknown): void => {
 	}
 };
 
+function defer<P = unknown>() {
+	let isResolved = false;
+	const {promise, resolve, reject} = Promise.withResolvers<P>();
+
+	promise.catch(() => {
+		// A promise that nobody reads must not report an `unhandledRejection`. Its readers still get the error.
+	});
+
+	return {
+		promise,
+		reject,
+		resolve(value: P) {
+			isResolved = true;
+			resolve(value);
+		},
+		get isResolved() {
+			return isResolved;
+		},
+	};
+}
+
 const INTERNAL_KEY = '__internal__';
 const MIGRATION_KEY = `${INTERNAL_KEY}.migrations.version`;
 
 // Holds the store whose async `load()` the current code runs in, migration hooks and callbacks included.
-// Until that load finishes, the staged data is reachable from this code only.
+// Until that load finishes, only this code can change the staged data.
 const loadScope = new AsyncLocalStorage<unknown>();
 
 export default class Conf<T extends Record<string, any> = Record<string, unknown>> implements Iterable<[keyof T, T[keyof T]]> {
@@ -88,9 +109,13 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	#atomicChangeLock?: PromiseWithResolvers<void>;
 	#lastUpdate = Date.now();
 
-	// Always `true` in sync mode. In async mode, `true` once `load()` has succeeded.
-	#isLoaded = false;
+	// Settles with the first `load()`. Exposed as `whenLoaded`.
+	readonly #loaded = defer<Conf<T>>();
 	#loadPromise?: Promise<void>;
+	// A callback that outlives the load stays in `loadScope`, so the scope alone does not tell whether the load still runs.
+	#isLoading = false;
+	// Async mode: whether `load()` has read the data. Every caller can read the store from then on, also while the migrations run. A failed load takes it back.
+	#isDataLoaded = false;
 	// Counts the changes of the data. The data is on disk when `#writtenRevision` has caught up.
 	#revision = 0;
 	#writtenRevision = 0;
@@ -112,7 +137,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			return;
 		}
 
-		this.#isLoaded = true;
+		this.#loaded.resolve(this);
 
 		for (const _step of this.#initializeStore(options)) {
 			// Sync mode does not await what a migration returns.
@@ -137,7 +162,24 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	}
 
 	/**
-	Load the store from disk. Required in async mode before anything else: until the returned promise resolves, reading, changing or watching the store throws.
+	Whether the store is loaded. Always `true` in sync mode. In async mode, `true` once `load()` has resolved.
+	*/
+	get isLoaded(): boolean {
+		return this.#loaded.isResolved;
+	}
+
+	/**
+	Settles with the store's load: resolves when `load()` resolves, rejects with the same error when it rejects.
+	It does not start the load. Until something calls `load()`, it stays pending. In sync mode it is already resolved.
+	*/
+	get whenLoaded(): Promise<Conf<T>> {
+		return loadScope.getStore() === this && this.#isLoading ? Promise.resolve(this) : this.#loaded.promise;
+	}
+
+	/**
+	Load the store from disk. Required in async mode before anything else: reading or watching the store throws until the data is read, and changing it throws until the returned promise resolves, except in the store's own migrations.
+
+	When the load wrote anything, migration bookkeeping included, it dispatches one `change` event once it resolves.
 
 	All calls share one load. The promise rejects when the file cannot be read or a migration fails. The store then stays unusable.
 
@@ -145,7 +187,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	*/
 	async load(): Promise<void> {
 		// The store's own `load()` (a migration or hook) works on the staged data already. Awaiting the load from there would never settle.
-		if (this.#isLoaded || loadScope.getStore() === this) {
+		if (this.#loaded.isResolved || (loadScope.getStore() === this && this.#isLoading)) {
 			return;
 		}
 
@@ -173,8 +215,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			return;
 		}
 
-		if (!this.#isLoaded) {
-			if (loadScope.getStore() === this) {
+		if (!this.#loaded.isResolved) {
+			if (loadScope.getStore() === this && this.#isLoading) {
 				throw new Error('`flush()` cannot be used inside the store\'s own `load()`. The changes of a migration are written when the load finishes.');
 			}
 
@@ -524,7 +566,10 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	```
 	*/
 	get store(): T {
-		this.#assertLoaded();
+		// Once the load has read the data, every caller can read it, also while the migrations change it
+		if (!this.#isDataLoaded) {
+			this.#assertLoaded();
+		}
 
 		if (!this.#cache) {
 			this._read();
@@ -569,8 +614,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 		this._write(value);
 
-		// What an async `load()` stages is not announced
-		if (this.#isLoaded) {
+		// What an async `load()` stages is announced when the load finishes
+		if (this.#loaded.isResolved) {
 			this.triggerChangeEvent();
 		}
 	}
@@ -643,7 +688,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	writeToDisk(): void {
 		if (this.#options.mode === 'async') {
 			// Before `load()` has finished there is nothing to write: what it stages is written when it finishes.
-			if (this.#isLoaded) {
+			if (this.#loaded.isResolved) {
 				this._cancelWriteTimeout();
 				this.#requestWrite();
 			}
@@ -851,7 +896,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		this.#revision++;
 
 		// What an async `load()` stages stays in memory until the load finishes
-		if (this.#isLoaded) {
+		if (this.#loaded.isResolved) {
 			this._scheduleWrite();
 		}
 	}
@@ -1235,8 +1280,11 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	}
 
 	async #load(): Promise<void> {
+		this.#isLoading = true;
+
 		try {
 			await this._readAsync();
+			this.#isDataLoaded = true;
 
 			const steps = this.#initializeStore(this.#options);
 			let step = steps.next();
@@ -1253,25 +1301,35 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 				step = steps.next();
 			}
 		} catch (error: unknown) {
+			// Before the write: a callback that outlives the failed load must not change the data that write or a later one puts on disk.
+			this.#isLoading = false;
+			this.#isDataLoaded = false;
+
 			// A failed migration keeps the migrations that completed before it. They still have to reach the disk.
 			if (this.hasUnwrittenChanges) {
 				this.#requestWrite();
 				await this.#writeSequence;
 			}
 
+			this.#loaded.reject(error);
 			throw error;
 		}
 
-		this.#isLoaded = true;
+		this.#isLoading = false;
+		this.#loaded.resolve(this);
 
-		if (this.hasUnwrittenChanges) {
-			this._scheduleWrite();
+		if (!this.hasUnwrittenChanges) {
+			return;
 		}
+
+		// What the load staged is written and announced now
+		this._scheduleWrite();
+		this.triggerChangeEvent();
 	}
 
 	// The store's own `load()` is let through: it works on the data it stages.
 	#assertLoaded(): void {
-		if (!this.#isLoaded && loadScope.getStore() !== this) {
+		if (!this.#loaded.isResolved && !(loadScope.getStore() === this && this.#isLoading)) {
 			throw new Error('The store is not loaded yet. Await `load()` before you use it.');
 		}
 	}

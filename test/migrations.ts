@@ -1717,7 +1717,7 @@ describe('Migrations', () => {
 			assert.strictEqual(reopened.get('second'), true);
 		});
 
-		it('async migrations - an open migration is invisible to other callers and to the disk', async () => {
+		it('async migrations - other callers can read an open migration but not change it, and nothing is written or reported before the load finishes', async () => {
 			const original = {legacy: 'value'};
 			const {cwd, configPath} = createStoreFile(original);
 			const entered = Promise.withResolvers<void>();
@@ -1759,15 +1759,22 @@ describe('Migrations', () => {
 			const loading = conf.load();
 			await entered.promise;
 
-			// Another caller that holds the same instance
-			assert.throws(() => conf.get('draft'), {message: /not loaded/v});
-			assert.throws(() => conf.store, {message: /not loaded/v});
+			// Another caller that holds the same instance reads the data, unfinished as it is, but cannot change it
+			assert.strictEqual(conf.isLoaded, false);
+			assert.strictEqual(conf.get('draft'), true);
+			assert.strictEqual(conf.has('legacy'), false);
 			assert.throws(() => {
 				conf.set('other', true);
 			}, {message: /not loaded/v});
 			assert.throws(() => {
 				conf.clear();
 			}, {message: /not loaded/v});
+
+			// What the migration changes from here on is reported once, when the load has finished
+			const reported: unknown[] = [];
+			conf.onDidChange('migrated', (newValue, oldValue) => {
+				reported.push({newValue, oldValue, isLoaded: conf.isLoaded});
+			});
 
 			// A forced write and a flush from outside, as on shutdown
 			conf.writeToDisk();
@@ -1788,6 +1795,9 @@ describe('Migrations', () => {
 			assert.strictEqual(conf.get('draft'), true);
 			assert.strictEqual(conf.get('migrated'), true);
 			assert.strictEqual(conf.has('legacy'), false);
+			assert.strictEqual(conf.has('other'), false);
+			assert.strictEqual(changeEvents, 1);
+			assert.deepStrictEqual(reported, [{newValue: true, oldValue: undefined, isLoaded: true}]);
 
 			await flushing;
 			assert.strictEqual(conf.hasUnwrittenChanges, false);
@@ -2057,7 +2067,9 @@ describe('Migrations', () => {
 			// The migration is still open: the outside caller must not be let through
 			await delay(50);
 			assert.strictEqual(isOutsideLoadSettled, false);
-			assert.throws(() => conf.get('stable'), {message: /not loaded/v});
+			assert.throws(() => {
+				conf.set('stable', 'changed');
+			}, {message: /not loaded/v});
 
 			release.resolve();
 			await loading;
@@ -2087,6 +2099,116 @@ describe('Migrations', () => {
 			assert.throws(() => conf.get('stable'), {message: /not loaded/v});
 			assert.strictEqual(conf.hasUnwrittenChanges, false);
 			assert.deepStrictEqual(readStoreFile(configPath), {stable: 'data'});
+		});
+
+		// A callback registered inside a migration keeps running in the store's own load context after that load has failed.
+		// The probe is defined here, not in the callback: the context comes from where `.then` is registered.
+		const notLoadedMessage = 'The store is not loaded yet. Await `load()` before you use it.';
+		const messageOf = (action: () => unknown): string => {
+			try {
+				action();
+				return 'returned';
+			} catch (error) {
+				return (error as Error).message;
+			}
+		};
+
+		const settleOf = async (promise: Promise<unknown>): Promise<unknown> => promise.then(() => 'resolved').catch((error: unknown) => error);
+
+		const probeAccess = (store: Conf) => ({
+			get: messageOf(() => store.get('stable')),
+			set: messageOf(() => {
+				store.set('leaked', true);
+			}),
+		});
+
+		const probeStore = async (store: Conf) => ({
+			...probeAccess(store),
+			load: await settleOf(store.load()),
+			whenLoaded: await settleOf(store.whenLoaded),
+			flush: await settleOf(store.flush()),
+			isLoaded: store.isLoaded,
+		});
+
+		it('async migrations - a callback that outlives a failed load is refused like any other caller', async () => {
+			const original = {stable: 'data'};
+			const {cwd, configPath} = createStoreFile(original);
+			const gate = Promise.withResolvers<void>();
+			const probed = Promise.withResolvers<Awaited<ReturnType<typeof probeStore>>>();
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						gate.promise.then(async () => probeStore(store)).then(probed.resolve).catch(probed.reject);
+						throw new Error('migration failed');
+					},
+				},
+			});
+
+			const loadError = await settleOf(conf.load());
+			assert.ok(loadError instanceof Error);
+			assert.match(loadError.message, /migration failed/v);
+
+			gate.resolve();
+			const outcome = await probed.promise;
+			assert.strictEqual(outcome.get, notLoadedMessage);
+			assert.strictEqual(outcome.set, notLoadedMessage);
+			assert.strictEqual(outcome.load, loadError);
+			assert.strictEqual(outcome.whenLoaded, loadError);
+			assert.strictEqual(outcome.flush, 'resolved');
+			assert.strictEqual(outcome.isLoaded, false);
+
+			await conf.flush();
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readStoreFile(configPath), original);
+		});
+
+		it('async migrations - a callback that runs while the failed load still writes is refused too', async () => {
+			const original = {stable: 'data'};
+			const {cwd, configPath} = createStoreFile(original);
+			const callbackGate = Promise.withResolvers<void>();
+			const writeEntered = Promise.withResolvers<void>();
+			const writeGate = Promise.withResolvers<void>();
+			const probed = Promise.withResolvers<{get: string; set: string}>();
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				encryption: {
+					async encrypt(data) {
+						writeEntered.resolve();
+						await writeGate.promise;
+						return Buffer.from(data);
+					},
+					decrypt: async data => data.toString(),
+				},
+				migrations: {
+					'1.0.0'(store) {
+						callbackGate.promise.then(() => probeAccess(store)).then(probed.resolve).catch(probed.reject);
+						throw new Error('migration failed');
+					},
+				},
+			});
+
+			const loading = settleOf(conf.load());
+			await writeEntered.promise;
+
+			// The migration has failed and the failure write is in flight: the load is over, only its write is open
+			callbackGate.resolve();
+			const outcome = await probed.promise;
+			assert.strictEqual(outcome.get, notLoadedMessage);
+			assert.strictEqual(outcome.set, notLoadedMessage);
+
+			writeGate.resolve();
+			const loadError = await loading;
+			assert.ok(loadError instanceof Error);
+			assert.match(loadError.message, /migration failed/v);
+
+			await conf.flush();
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readStoreFile(configPath), original);
 		});
 
 		it('async migrations - the error of a failed migration keeps the original error as `cause`', async () => {

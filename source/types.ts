@@ -185,7 +185,7 @@ export type Options<T extends Record<string, unknown>> = {
 
 	Note: The version the migrations use refers to the __project version__ by default. If you want to change this behavior, specify the `projectVersion` option.
 
-	In async `mode`, a handler can be async. `.load()` awaits each handler before it runs the next one, and nothing a handler changes is written or visible outside the handlers until every handler has finished. In sync `mode`, a returned promise is not awaited.
+	In async `mode`, a handler can be async. `.load()` awaits each handler before it runs the next one, and nothing a handler changes is written or reported as a change until every handler has finished. In sync `mode`, a returned promise is not awaited.
 
 	@example
 	```

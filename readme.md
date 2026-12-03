@@ -246,8 +246,8 @@ const store = new Conf({
 In async [`mode`](#mode), a handler can be async:
 
 - [`.load()`](#load) awaits each handler before it runs the next one.
-- Inside a handler, the store works as usual, also after an `await`. Outside of the handlers, the store stays unusable until `.load()` has resolved.
-- Nothing a handler changes is written before the load finishes, not even when the handler calls `.writeToDisk()`. The changes of all handlers are written together after the last one.
+- Inside a handler, the store works as usual, also after an `await`. Outside of the handlers, the store can be read as soon as its data is read, also while the handlers run, and shows their unfinished changes. Changing it there throws until `.load()` has resolved.
+- Nothing a handler changes is written or reported before the load finishes, not even when the handler calls `.writeToDisk()`. The changes of all handlers are written together after the last one and reported then with one `change` event. An `.onDidChange()` or `.onDidAnyChange()` callback added while the handlers ran gets the value it saw then as `oldValue`.
 - When a handler throws or rejects, its changes are dropped and `.load()` rejects. The handlers that finished before it are kept and written, so only the failed handler and the ones after it run again next time.
 - A handler cannot await `.flush()` of the store it migrates. Other stores that are already loaded work normally inside a handler.
 
@@ -386,7 +386,7 @@ With `'sync'`, the constructor reads the file and every write is synchronous.
 
 With `'async'`, the constructor does no file I/O:
 
-- You must await [`.load()`](#load) before you use the store. Until it has resolved, reading, changing or watching the store throws.
+- You must await [`.load()`](#load) before you use the store. Changing the store throws until it has resolved. Reading or watching it throws until the file is read, so it works already while the [migrations](#migrations) run.
 - After that, reads and changes are still synchronous. A change is visible in memory at once and is written to the file in the background.
 - The store writes one thing at a time, and each write takes the latest data. An older write can never replace a newer one.
 - Await [`.flush()`](#flush) when the data has to be on disk, for example before the process exits.
@@ -704,11 +704,38 @@ Get the path to the config file.
 
 Returns a `Promise` that resolves when the store has been read from the config file.
 
-Required in async [`mode`](#mode) before anything else. It reads and decrypts the file, applies the `defaults` and runs the [`migrations`](#migrations). All calls share one load.
+Required in async [`mode`](#mode) before anything else. It reads and decrypts the file, applies the `defaults` and runs the [`migrations`](#migrations). All calls share one load. When the load wrote anything, migration bookkeeping included, it dispatches one `change` event once it resolves.
 
 The promise rejects when the file cannot be read or decrypted, when the data does not match the `schema`, or when a migration fails. The store then stays unusable, and later calls reject with the same error. A failed write of the loaded data does not reject it.
 
 In sync mode, the constructor has already loaded the store, so this resolves right away.
+
+#### .isLoaded
+
+Type: `boolean`
+
+Whether the store is loaded. Read-only.
+
+Always `true` in sync mode. In async [`mode`](#mode), it turns `true` once [`.load()`](#load) has resolved, and stays `false` after a failed load.
+
+#### .whenLoaded
+
+Type: `Promise<Conf>`
+
+A `Promise` that settles with the store's load. Read-only.
+
+It resolves when [`.load()`](#load) resolves and rejects with the same error when it rejects. It does not start the load: until something calls `.load()`, it stays pending. Use it where code needs the store but another part of the app owns the `.load()` call:
+
+```js
+// Where the app starts
+await config.load();
+
+// Elsewhere
+await config.whenLoaded;
+console.log(config.get('unicorn'));
+```
+
+In sync mode, the constructor has already loaded the store, so it is already resolved. Inside a [migration](#migrations) or [`beforeEachMigration`](#beforeeachmigration) of the store, it resolves right away, the same as `.load()`.
 
 #### .flush()
 

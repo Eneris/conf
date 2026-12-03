@@ -616,7 +616,7 @@ describe('Advanced Features', () => {
 			t.assert.deepStrictEqual(readPlainFile(conf.path), {foo: 'bar', baz: 1});
 		});
 
-		it('refuses every access until `load()` has finished', async () => {
+		it('refuses every access until `load()` has read the data', async () => {
 			const cwd = createTempDirectory();
 			fs.writeFileSync(path.join(cwd, 'config.json'), encode(JSON.stringify({foo: 'bar', list: []})));
 
@@ -967,6 +967,215 @@ describe('Advanced Features', () => {
 			await conf.flush();
 			assert.strictEqual(conf.hasUnwrittenChanges, false);
 			assert.strictEqual(fs.readFileSync(configPath, 'utf8'), 'not decryptable');
+		});
+
+		it('`isLoaded` is `false` until `load()` has resolved', async () => {
+			const cwd = createTempDirectory();
+			fs.writeFileSync(path.join(cwd, 'config.json'), encode(JSON.stringify({foo: 'bar'})));
+
+			const release = Promise.withResolvers<void>();
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				encryption: {
+					encrypt: encryption.encrypt,
+					async decrypt(data) {
+						await release.promise;
+						return decode(data);
+					},
+				},
+			});
+
+			assert.strictEqual(conf.isLoaded, false);
+
+			const loading = conf.load();
+			assert.strictEqual(conf.isLoaded, false);
+
+			release.resolve();
+			await loading;
+			assert.strictEqual(conf.isLoaded, true);
+		});
+
+		it('`whenLoaded` stays pending until `load()` is called, then resolves with it', async () => {
+			const cwd = createTempDirectory();
+			fs.writeFileSync(path.join(cwd, 'config.json'), encode(JSON.stringify({foo: 'bar'})));
+
+			const release = Promise.withResolvers<void>();
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				encryption: {
+					encrypt: encryption.encrypt,
+					async decrypt(data) {
+						await release.promise;
+						return decode(data);
+					},
+				},
+			});
+
+			let isSettled = false;
+			const waiting = conf.whenLoaded.finally(() => {
+				isSettled = true;
+			});
+
+			// It does not start the load: nothing settles it while nobody calls `load()`
+			await setTimeout(20);
+			assert.strictEqual(isSettled, false);
+			assert.strictEqual(conf.isLoaded, false);
+
+			// Still pending while the load is in progress
+			const loading = conf.load();
+			await setTimeout(20);
+			assert.strictEqual(isSettled, false);
+
+			release.resolve();
+			await loading;
+			await waiting;
+			assert.strictEqual(isSettled, true);
+			assert.strictEqual(conf.get('foo'), 'bar');
+
+			// A `whenLoaded` read after the load is resolved too
+			await conf.whenLoaded;
+		});
+
+		it('`whenLoaded` rejects with the error of a failed `load()`, and `isLoaded` stays `false`', async () => {
+			const cwd = createTempDirectory();
+			fs.writeFileSync(path.join(cwd, 'config.json'), 'not decryptable');
+
+			const failure = new Error('cannot decrypt');
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				encryption: {
+					encrypt: encryption.encrypt,
+					async decrypt() {
+						throw failure;
+					},
+				},
+			});
+
+			const waiting = conf.whenLoaded;
+			const isFailure = (error: unknown): boolean => error === failure;
+			await assert.rejects(conf.load(), isFailure);
+			await assert.rejects(waiting, isFailure);
+			assert.strictEqual(conf.isLoaded, false);
+
+			// A `whenLoaded` read after the failure rejects with the same error
+			await assert.rejects(conf.whenLoaded, isFailure);
+		});
+
+		it('a `whenLoaded` that nobody reads does not cause an unhandled rejection when `load()` fails', async () => {
+			const cwd = createTempDirectory();
+			fs.writeFileSync(path.join(cwd, 'config.json'), 'not decryptable');
+
+			const crashes = collectCrashes();
+
+			try {
+				const conf = new Conf({
+					cwd,
+					mode: 'async',
+					encryption: {
+						encrypt: encryption.encrypt,
+						async decrypt() {
+							throw new Error('cannot decrypt');
+						},
+					},
+				});
+
+				await assert.rejects(conf.load(), {message: 'cannot decrypt'});
+				// `unhandledRejection` is raised after the microtask queue has drained
+				await setTimeout(50);
+			} finally {
+				crashes.stop();
+			}
+
+			assert.deepStrictEqual(crashes.reported, []);
+		});
+
+		it('in sync mode, `isLoaded` is `true` and `whenLoaded` is already resolved', async () => {
+			const conf = new Conf({cwd: createTempDirectory()});
+			assert.strictEqual(conf.isLoaded, true);
+
+			let isSettled = false;
+			const waiting = conf.whenLoaded.then(() => {
+				isSettled = true;
+			});
+			await waiting;
+			assert.strictEqual(isSettled, true);
+		});
+
+		it('inside a migration, `whenLoaded` is already resolved and does not wait for the load', async () => {
+			const cwd = createTempDirectory();
+			// Migrations run for an existing file only
+			fs.writeFileSync(path.join(cwd, 'config.json'), JSON.stringify({legacy: 'value'}));
+			const waited: boolean[] = [];
+
+			const conf = new Conf<Record<string, unknown>>({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					async '1.0.0'(store) {
+						// Would deadlock: the load waits for this migration
+						await store.whenLoaded;
+						waited.push(store.isLoaded);
+						store.set('migrated', true);
+					},
+				},
+			});
+
+			await conf.load();
+			assert.deepStrictEqual(waited, [false]);
+			assert.strictEqual(conf.get('migrated'), true);
+			await conf.whenLoaded;
+			assert.strictEqual(conf.isLoaded, true);
+		});
+
+		it('`whenLoaded` resolves with the store itself', async () => {
+			const syncConf = new Conf({cwd: createTempDirectory()});
+			assert.strictEqual(await syncConf.whenLoaded, syncConf);
+
+			const seenInMigration: unknown[] = [];
+			const cwd = createTempDirectory();
+			// Migrations run for an existing file only
+			fs.writeFileSync(path.join(cwd, 'config.json'), JSON.stringify({legacy: 'value'}));
+			const conf = new Conf<Record<string, unknown>>({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					async '1.0.0'(store) {
+						seenInMigration.push(await store.whenLoaded);
+					},
+				},
+			});
+
+			const waitingBeforeLoad = conf.whenLoaded;
+			await conf.load();
+			assert.strictEqual(await waitingBeforeLoad, conf);
+			assert.strictEqual(await conf.whenLoaded, conf);
+			assert.deepStrictEqual(seenInMigration.map(store => store === conf), [true]);
+		});
+
+		it('`load()` reports what it changed with one `change` event, and nothing when it changed nothing', async () => {
+			const countChangeEvents = async (defaults?: Record<string, unknown>): Promise<number> => {
+				const cwd = createTempDirectory();
+				fs.writeFileSync(path.join(cwd, 'config.json'), JSON.stringify({foo: 'bar'}));
+				const conf = new Conf({cwd, mode: 'async', defaults});
+
+				let changeEvents = 0;
+				conf.events.addEventListener('change', () => {
+					changeEvents++;
+				});
+
+				await conf.load();
+				await conf.flush();
+				return changeEvents;
+			};
+
+			// The defaults add a key to the data of the file
+			assert.strictEqual(await countChangeEvents({unicorn: true}), 1);
+			assert.strictEqual(await countChangeEvents(), 0);
 		});
 
 		it('`flush()` before `load()` writes nothing, and during `load()` it waits for it', async () => {
