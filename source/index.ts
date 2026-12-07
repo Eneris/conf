@@ -12,26 +12,23 @@ import {
 	deleteProperty,
 } from 'dot-prop';
 import envPaths from 'env-paths';
-import {writeFile as atomicWriteFile, writeFileSync as atomicWriteFileSync} from 'atomically';
 import {Ajv2020 as Ajv, type ValidateFunction as AjvValidateFunction} from 'ajv/dist/2020.js';
 import ajvFormatsModule from 'ajv-formats';
 import debounceFn from 'debounce-fn';
-import semver from 'semver';
 import {type JSONSchema} from 'json-schema-typed';
 import {
-	type Deserialize,
-	type Migrations,
 	type OnDidChangeCallback,
 	type Options,
-	type Serialize,
 	type Unsubscribe,
 	type OnDidAnyChangeCallback,
-	type BeforeEachMigrationCallback,
 	type DotNotationKeyOf,
 	type DotNotationValueOf,
 	type PartialObjectDeep,
 	type Schema,
 } from './types.js';
+import {planMigrations} from './migrations.js';
+import {Persistence, type StoredData} from './persistence.js';
+import {type Steps, runAsync, runSync} from './steps.js';
 
 const createPlainObject = <T = Record<string, unknown>>(): T => Object.create(null);
 
@@ -104,8 +101,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	#internalBackup?: Record<string, unknown>;
 	// Whether the last read found no config file. Such a store has no old data for the migrations.
 	#isNewStore = false;
-	#writePending = false;
-	#writeTimer?: NodeJS.Timeout;
+	readonly #persistence: Persistence<T>;
 	#atomicChangeLock?: PromiseWithResolvers<void>;
 	#lastUpdate = Date.now();
 
@@ -116,21 +112,15 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	#isLoading = false;
 	// Async mode: whether `load()` has read the data. Every caller can read the store from then on, also while the migrations run. A failed load takes it back.
 	#isDataLoaded = false;
-	// Counts the changes of the data. The data is on disk when `#writtenRevision` has caught up.
-	#revision = 0;
-	#writtenRevision = 0;
-	// Async mode: the write sequence in flight, and whether another write was requested behind it.
-	#writeSequence?: Promise<void>;
-	#isWriteQueued = false;
 
 	constructor(partialOptions: Readonly<Partial<Options<T>>> = {}) {
 		const options = this.#prepareOptions(partialOptions);
 		this.#options = options;
 		this.#setupValidator(options);
 		this.#applyDefaultValues(options);
-		this.#configureSerialization(options);
 		this.events = new EventTarget();
-		this.path = this.#resolvePath(options);
+		this.#persistence = new Persistence(options, () => this.#cache ?? createPlainObject<T>());
+		this.path = this.#persistence.path;
 
 		// In async mode the constructor does no file I/O: `load()` reads the store.
 		if (options.mode === 'async') {
@@ -139,9 +129,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 		this.#loaded.resolve(this);
 
-		for (const _step of this.#initializeStore(options)) {
-			// Sync mode does not await what a migration returns.
-		}
+		// Sync mode does not await what a migration returns
+		runSync(this.#initializeStore(options));
 
 		if (options.watch) {
 			this._watch();
@@ -158,7 +147,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	In async mode this covers a write that waits for `writeTimeout`, is queued, is in flight, or has failed. It turns `false` only when the latest data has been written.
 	*/
 	get hasUnwrittenChanges(): boolean {
-		return this.#revision !== this.#writtenRevision;
+		return this.#persistence.hasUnwrittenChanges;
 	}
 
 	/**
@@ -203,18 +192,6 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	The promise does not reject when a write fails. The failure is logged, and `hasUnwrittenChanges` stays `true` so that a later call can try again.
 	*/
 	async flush(): Promise<void> {
-		if (this.#options.mode !== 'async') {
-			if (this.hasUnwrittenChanges) {
-				try {
-					this.writeToDisk();
-				} catch (error: unknown) {
-					this.#logWriteFailure(error);
-				}
-			}
-
-			return;
-		}
-
 		if (!this.#loaded.isResolved) {
 			if (loadScope.getStore() === this && this.#isLoading) {
 				throw new Error('`flush()` cannot be used inside the store\'s own `load()`. The changes of a migration are written when the load finishes.');
@@ -227,19 +204,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			}
 		}
 
-		// Each revision is requested at most once here, so a failing write is not retried forever.
-		let requestedRevision: number | undefined;
-
-		while (this.#writeSequence !== undefined || (this.hasUnwrittenChanges && requestedRevision !== this.#revision)) {
-			if (this.#writeSequence === undefined) {
-				requestedRevision = this.#revision;
-				this._cancelWriteTimeout();
-				this.#requestWrite();
-			}
-
-			// eslint-disable-next-line no-await-in-loop
-			await this.#writeSequence;
-		}
+		await this.#persistence.flush();
 	}
 
 	clearCache(): void {
@@ -247,7 +212,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			throw new Error('`clearCache()` is not supported in async mode.');
 		}
 
-		if (this.#writePending) {
+		if (this.#persistence.hasWaitingWrite) {
 			return;
 		}
 
@@ -686,64 +651,9 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	In sync mode the file is written before this returns. In async mode this only requests the write, behind any write in flight, and returns at once: await `flush()` to know when the data is on disk. Nothing is requested when the disk is already up to date.
 	*/
 	writeToDisk(): void {
-		if (this.#options.mode === 'async') {
-			// Before `load()` has finished there is nothing to write: what it stages is written when it finishes.
-			if (this.#loaded.isResolved) {
-				this._cancelWriteTimeout();
-				this.#requestWrite();
-			}
-
-			return;
-		}
-
-		this._cancelWriteTimeout();
-
-		// Validation already done in _write(), no need to validate again here
-		this._writeFileSync(this._serialize(this.#cache ?? createPlainObject<T>()));
-		this.#writtenRevision = this.#revision;
-	}
-
-	private _writeFileSync(data: string): void {
-		this._ensureDirectory();
-
-		// Temporary workaround for Conf being packaged in a Ubuntu Snap app.
-		// See https://github.com/sindresorhus/conf/pull/82
-		if (process.env.SNAP !== undefined && process.env.SNAP !== '') {
-			fs.writeFileSync(this.path, data, {mode: this.#options.configFileMode});
-		} else {
-			try {
-				atomicWriteFileSync(this.path, data, {mode: this.#options.configFileMode});
-			} catch (error: unknown) {
-				// Fix for https://github.com/sindresorhus/electron-store/issues/106
-				// Sometimes on Windows, we will get an EXDEV error when atomic writing
-				// (even though to the same directory), so we fall back to non atomic write
-				if ((error as NodeJS.ErrnoException)?.code === 'EXDEV') {
-					fs.writeFileSync(this.path, data, {mode: this.#options.configFileMode});
-					return;
-				}
-
-				throw error;
-			}
-		}
-	}
-
-	// The async twin of `_writeFileSync()`, with the same Snap and `EXDEV` fallbacks.
-	private async _writeFile(data: string | Buffer): Promise<void> {
-		await fs.promises.mkdir(path.dirname(this.path), {recursive: true});
-
-		if (process.env.SNAP !== undefined && process.env.SNAP !== '') {
-			await fs.promises.writeFile(this.path, data, {mode: this.#options.configFileMode});
-		} else {
-			try {
-				await atomicWriteFile(this.path, data, {mode: this.#options.configFileMode});
-			} catch (error: unknown) {
-				if ((error as NodeJS.ErrnoException)?.code === 'EXDEV') {
-					await fs.promises.writeFile(this.path, data, {mode: this.#options.configFileMode});
-					return;
-				}
-
-				throw error;
-			}
+		// Before an async `load()` has finished there is nothing to write: what it stages is written when it finishes.
+		if (this.#loaded.isResolved) {
+			this.#persistence.writeNow();
 		}
 	}
 
@@ -794,18 +704,6 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		};
 	}
 
-	private readonly _deserialize: Deserialize<T> = value => {
-		const {deserialize} = this.#options;
-
-		return deserialize ? deserialize(value) : JSON.parse(value);
-	};
-
-	private readonly _serialize: Serialize<T> = value => {
-		const {serialize} = this.#options;
-
-		return serialize ? serialize(value) : JSON.stringify(value, undefined, '\t');
-	};
-
 	private _validate(data: T | unknown): void {
 		if (!this.#validator) {
 			return;
@@ -827,54 +725,16 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	}
 
 	private _read(): void {
-		this.#internalBackup = undefined;
-
-		try {
-			// As in `_readAsync()`, only data that versioned migrations still have to fix is not validated
-			this._setCacheFromFile(fs.readFileSync(this.path).toString(), !(this.#isInMigration && this.#options.migrations));
-			this.#isNewStore = false;
-		} catch (error: unknown) {
-			if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-				this.#isNewStore = true;
-				this._ensureDirectory();
-			} else if (!this._shouldClearInvalidConfig(error)) {
-				throw error;
-			}
-
-			this.#cache = createPlainObject();
-		}
+		// Only data that versioned migrations still have to fix is not validated
+		runSync(this.#readStore(!(this.#isInMigration && this.#options.migrations)));
 	}
 
-	// The async twin of `_read()`, for the one read in `load()`.
-	private async _readAsync(): Promise<void> {
-		const {encryption, migrations} = this.#options;
-
-		try {
-			const data = await fs.promises.readFile(this.path);
-			const dataString = encryption ? await encryption.decrypt(data) : data.toString();
-			// As in `_read()`, data that migrations still have to fix is not validated
-			this._setCacheFromFile(dataString, !migrations);
-			this.#isNewStore = false;
-		} catch (error: unknown) {
-			if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-				this.#isNewStore = true;
-				await fs.promises.mkdir(path.dirname(this.path), {recursive: true});
-			} else if (!this._shouldClearInvalidConfig(error)) {
-				throw error;
-			}
-
-			this.#cache = createPlainObject();
-		}
-	}
-
-	private _setCacheFromFile(dataString: string, shouldValidate: boolean): void {
-		const deserializedData = this._deserialize(dataString);
-
+	private _setCacheFromFile(data: T, shouldValidate: boolean): void {
 		if (shouldValidate) {
-			this._validate(deserializedData);
+			this._validate(data);
 		}
 
-		this.#cache = Object.assign(createPlainObject(), deserializedData);
+		this.#cache = Object.assign(createPlainObject(), data);
 		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
 		this.#internalBackup = this.#cache[INTERNAL_KEY] ?? undefined;
 	}
@@ -893,50 +753,12 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		this.#cache = structuredClone(value);
 
 		this.#lastUpdate = Date.now();
-		this.#revision++;
+		this.#persistence.markChanged();
 
 		// What an async `load()` stages stays in memory until the load finishes
 		if (this.#loaded.isResolved) {
-			this._scheduleWrite();
+			this.#persistence.scheduleWrite();
 		}
-	}
-
-	// Writes right away, then collects the changes of the next `writeTimeout` milliseconds into one more write.
-	private _scheduleWrite(): void {
-		if (this.#writeTimer) {
-			this.#writePending = true;
-		} else {
-			this.writeToDisk();
-			this._startWriteTimeout();
-		}
-	}
-
-	private _startWriteTimeout() {
-		this._cancelWriteTimeout();
-
-		const hasWriteTimeout = Boolean(this.#options?.writeTimeout);
-		if (hasWriteTimeout) {
-			this.#writeTimer = setTimeout(() => {
-				this.#writeTimer = undefined;
-
-				if (!this.#writePending) {
-					return;
-				}
-
-				this.#writePending = false;
-				this.writeToDisk();
-			}, this.#options.writeTimeout);
-		}
-	}
-
-	private _cancelWriteTimeout() {
-		if (!this.#writeTimer) {
-			return;
-		}
-
-		clearTimeout(this.#writeTimer);
-		this.#writeTimer = undefined;
-		this.#writePending = false;
 	}
 
 	private _watch(): void {
@@ -987,53 +809,6 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		}
 	}
 
-	// Runs the pending migrations. A generator, so that sync and async mode share one implementation.
-	// It yields what each `beforeEachMigration` hook and each migration returns. Sync mode ignores the yielded values.
-	// Async mode awaits each one and throws a rejection back in at the `yield`, where the `catch` below handles it like a synchronous throw.
-	private * _migrate(migrations: Migrations<T>, versionToMigrate: string, beforeEachMigration?: BeforeEachMigrationCallback<T>): Generator<unknown, void, undefined> {
-		// Read the version from the cache, since the `store` getter removes the key it is stored under.
-		// An earlier version could leave a range in the file when a migration failed partway through. A range cannot be compared as a version, so treat it as unknown and let the migrations run again.
-		const storedVersion = getProperty(this.#cache!, MIGRATION_KEY, '0.0.0');
-		let previousMigratedVersion = this._isVersionInRangeFormat(storedVersion) ? '0.0.0' : storedVersion;
-
-		const newerVersions = Object.keys(migrations)
-			.filter(candidateVersion => this._shouldPerformMigration(candidateVersion, previousMigratedVersion, versionToMigrate));
-
-		let storeBackup = cloneWithNullProto(this.store);
-
-		for (const version of newerVersions) {
-			const fromVersion = previousMigratedVersion;
-
-			yield * this._runMigrationStep(storeBackup, function * () {
-				if (beforeEachMigration) {
-					yield beforeEachMigration(this, {
-						fromVersion,
-						toVersion: version,
-						finalVersion: versionToMigrate,
-						versions: newerVersions,
-					});
-				}
-
-				const migration = migrations[version];
-				yield migration?.(this);
-
-				// A range is not a concrete version, so recording it would leave a value behind that nothing can compare against.
-				if (!this._isVersionInRangeFormat(version)) {
-					this._set(MIGRATION_KEY, version);
-				}
-			});
-
-			previousMigratedVersion = version;
-			storeBackup = cloneWithNullProto(this.store);
-		}
-
-		// Record the version a store with no version has reached, and only ever move the recorded one forward. An app that runs an older `projectVersion` than the store was migrated with must not rewrite the recorded version, since the migrations would then run again on the next upgrade.
-		const recordedVersion = getProperty(this.#cache!, MIGRATION_KEY) as string | undefined;
-		if (recordedVersion === undefined || this._isVersionInRangeFormat(recordedVersion) || semver.gt(versionToMigrate, recordedVersion)) {
-			this._set(MIGRATION_KEY, versionToMigrate);
-		}
-	}
-
 	// Runs one migration step, a versioned migration with its `beforeEachMigration` hook or the `initMigration`.
 	// When the step throws, or rejects in async mode, the store goes back to `storeBackup` and the error is rethrown.
 	private * _runMigrationStep(storeBackup: T, step: (this: Conf<T>) => Generator<unknown, void, undefined>): Generator<unknown, void, undefined> {
@@ -1072,22 +847,6 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 	private _isReservedKeyPath(candidate: string): boolean {
 		return candidate === INTERNAL_KEY || candidate.startsWith(`${INTERNAL_KEY}.`);
-	}
-
-	private _isVersionInRangeFormat(version: string): boolean {
-		return semver.clean(version) === null;
-	}
-
-	private _shouldPerformMigration(candidateVersion: string, previousMigratedVersion: string, versionToMigrate: string): boolean {
-		if (previousMigratedVersion === '') {
-			return false;
-		}
-
-		if (this._isVersionInRangeFormat(candidateVersion)) {
-			return previousMigratedVersion !== '0.0.0' && semver.satisfies(previousMigratedVersion, candidateVersion) ? false : semver.satisfies(versionToMigrate, candidateVersion);
-		}
-
-		return !(semver.lte(candidateVersion, previousMigratedVersion) || semver.gt(candidateVersion, versionToMigrate));
 	}
 
 	private _get<Key extends keyof T>(key: Key): T[Key] | undefined;
@@ -1212,17 +971,30 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		Object.assign(this.#defaultValues, options.defaults);
 	}
 
-	#configureSerialization(options: Partial<Options<T>>): void {
-		// Nothing to do
+	// Reads the config file into the cache. A generator, so that sync and async mode share one implementation: only async mode waits for the read.
+	* #readStore(shouldValidate: boolean): Steps {
+		this.#internalBackup = undefined;
+
+		try {
+			const stored = (yield this.#persistence.read()) as StoredData<T>;
+
+			if (stored !== undefined) {
+				this._setCacheFromFile(stored.data, shouldValidate);
+				this.#isNewStore = false;
+				return;
+			}
+
+			this.#isNewStore = true;
+		} catch (error: unknown) {
+			if (!this._shouldClearInvalidConfig(error)) {
+				throw error;
+			}
+		}
+
+		this.#cache = createPlainObject();
 	}
 
-	#resolvePath(options: Partial<Options<T>>): string {
-		const normalizedFileExtension = typeof options.fileExtension === 'string' ? options.fileExtension : undefined;
-		const fileExtension = normalizedFileExtension !== undefined && normalizedFileExtension !== '' ? `.${normalizedFileExtension}` : '';
-		return path.resolve(options.cwd!, `${options.configName ?? 'config'}${fileExtension}`);
-	}
-
-	// A generator for the sake of `_migrate()`.
+	// A generator for the sake of `#runMigrations()`.
 	* #initializeStore(options: Partial<Options<T>>): Generator<unknown, void, undefined> {
 		if (options.migrations ?? options.initMigration) {
 			yield * this.#runMigrations(options);
@@ -1240,8 +1012,16 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		}
 	}
 
+	// Runs the pending migrations. A generator, so that sync and async mode share one implementation.
+	// It yields what each `beforeEachMigration` hook and each migration returns. Sync mode ignores the yielded values.
+	// Async mode awaits each one and throws a rejection back in at the `yield`, where the `catch` in `_runMigrationStep()` handles it like a synchronous throw.
 	* #runMigrations(options: Partial<Options<T>>): Generator<unknown, void, undefined> {
-		const {migrations, initMigration, projectVersion} = options;
+		const {
+			migrations,
+			initMigration,
+			projectVersion,
+			beforeEachMigration,
+		} = options;
 		if (projectVersion === undefined || projectVersion === '') {
 			throw new Error('Please specify the `projectVersion` option.');
 		}
@@ -1257,22 +1037,49 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 				this.store = storeWithDefaults;
 			}
 
-			// A store that does not exist yet has nothing to migrate, so it starts at the current project version instead of running every migration against the new defaults
-			if (this.#isNewStore) {
-				this._set(MIGRATION_KEY, projectVersion);
+			const plan = planMigrations({
+				// Read the version from the cache, since the `store` getter removes the key it is stored under
+				storedVersion: getProperty(this.#cache!, MIGRATION_KEY),
+				projectVersion,
+				migrationVersions: migrations && Object.keys(migrations),
+				isNewStore: this.#isNewStore,
+				hasInitMigration: Boolean(initMigration),
+			});
+			const versions = plan.steps.map(step => step.version);
 
-				if (initMigration) {
-					// The getter returns a copy, so it serves as the backup
-					yield * this._runMigrationStep(this.store, function * () {
-						yield initMigration(this);
-					});
-				}
+			let storeBackup = cloneWithNullProto(this.store);
 
-				return;
+			for (const {version, fromVersion, recordsVersion} of plan.steps) {
+				yield * this._runMigrationStep(storeBackup, function * () {
+					if (beforeEachMigration) {
+						yield beforeEachMigration(this, {
+							fromVersion,
+							toVersion: version,
+							finalVersion: projectVersion,
+							versions,
+						});
+					}
+
+					const migration = migrations?.[version];
+					yield migration?.(this);
+
+					if (recordsVersion) {
+						this._set(MIGRATION_KEY, version);
+					}
+				});
+
+				storeBackup = cloneWithNullProto(this.store);
 			}
 
-			if (migrations) {
-				yield * this._migrate(migrations, projectVersion, options.beforeEachMigration);
+			if (plan.versionToRecord !== undefined) {
+				this._set(MIGRATION_KEY, plan.versionToRecord);
+			}
+
+			if (plan.runsInitMigration) {
+				// The getter returns a copy, so it serves as the backup
+				yield * this._runMigrationStep(this.store, function * () {
+					yield initMigration?.(this);
+				});
 			}
 		} finally {
 			this.#isInMigration = false;
@@ -1283,23 +1090,10 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		this.#isLoading = true;
 
 		try {
-			await this._readAsync();
+			// Data that migrations still have to fix is not validated
+			await runAsync(this.#readStore(!this.#options.migrations));
 			this.#isDataLoaded = true;
-
-			const steps = this.#initializeStore(this.#options);
-			let step = steps.next();
-
-			while (!step.done) {
-				try {
-					// eslint-disable-next-line no-await-in-loop
-					await step.value;
-				} catch (error: unknown) {
-					step = steps.throw(error);
-					continue;
-				}
-
-				step = steps.next();
-			}
+			await runAsync(this.#initializeStore(this.#options));
 		} catch (error: unknown) {
 			// Before the write: a callback that outlives the failed load must not change the data that write or a later one puts on disk.
 			this.#isLoading = false;
@@ -1307,8 +1101,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 			// A failed migration keeps the migrations that completed before it. They still have to reach the disk.
 			if (this.hasUnwrittenChanges) {
-				this.#requestWrite();
-				await this.#writeSequence;
+				await this.#persistence.flush();
 			}
 
 			this.#loaded.reject(error);
@@ -1323,7 +1116,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		}
 
 		// What the load staged is written and announced now
-		this._scheduleWrite();
+		this.#persistence.scheduleWrite();
 		this.triggerChangeEvent();
 	}
 
@@ -1332,57 +1125,6 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		if (!this.#loaded.isResolved && !(loadScope.getStore() === this && this.#isLoading)) {
 			throw new Error('The store is not loaded yet. Await `load()` before you use it.');
 		}
-	}
-
-	/**
-	Requests a write of the latest data through the single write sequence of the store.
-
-	A request made while a write is in flight is served right after it, with the data of that moment. So writes never overlap and an older write cannot land on top of a newer one.
-	*/
-	#requestWrite(): void {
-		if (this.#writeSequence) {
-			this.#isWriteQueued = true;
-		} else {
-			this.#writeSequence = this.#runWriteSequence();
-		}
-	}
-
-	async #runWriteSequence(): Promise<void> {
-		do {
-			this.#isWriteQueued = false;
-			// eslint-disable-next-line no-await-in-loop
-			await this.#writeLatest();
-		} while (this.#isWriteQueued);
-
-		this.#writeSequence = undefined;
-	}
-
-	/**
-	Serializes, encrypts and writes the latest data, unless it is on disk already.
-
-	Never rejects: a failure is logged and leaves `hasUnwrittenChanges` set, so that a later request tries again.
-	*/
-	async #writeLatest(): Promise<void> {
-		const revision = this.#revision;
-
-		if (revision === this.#writtenRevision) {
-			return;
-		}
-
-		try {
-			const {encryption} = this.#options;
-			const serialized = this._serialize(this.#cache!);
-			// Nothing is written before the encryption has succeeded
-			await this._writeFile(encryption ? await encryption.encrypt(serialized) : serialized);
-			this.#writtenRevision = revision;
-		} catch (error: unknown) {
-			this.#logWriteFailure(error);
-		}
-	}
-
-	// Logs the error only, never the data.
-	#logWriteFailure(error: unknown): void {
-		console.error(`Failed to write the config file ${this.path}`, error);
 	}
 }
 
