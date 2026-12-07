@@ -589,6 +589,12 @@ Set multiple items at once.
 
 Calls supplied mutation on the item and replaces it with its result.
 
+#### .merge(key, value)
+
+Merge the properties of `value` into the object at `key`.
+
+A missing item counts as an empty object. Throws a `TypeError` when the item or `value` is not an object; arrays count as non-objects.
+
 #### .get(key, defaultValue?)
 
 Get an item or `defaultValue` if the item does not exist.
@@ -667,6 +673,24 @@ const unsubscribe = config.onDidAnyChange(callback);
 unsubscribe();
 ```
 
+#### .runAtomicChange(handler)
+
+Returns a `Promise` that resolves when `handler` has finished.
+
+Runs `handler` while holding the atomic change lock: its changes dispatch no `change` event, and one `change` event follows when it finishes. An atomic change started while another one runs waits for it.
+
+#### .setAtomicChangeLock(shouldWaitForPrevious?)
+
+Returns a `Promise` for the lock, an object from [`Promise.withResolvers()`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/withResolvers). Call its `resolve()` to release the lock, which dispatches one `change` event.
+
+With `shouldWaitForPrevious` set to `true` (default), it waits until the held lock is released, then takes a new one. With `false`, it returns the held lock, if any.
+
+#### .currentAtomicChangeLock
+
+Type: `PromiseWithResolvers<void> | undefined`
+
+The held atomic change lock, if any. Read-only.
+
 #### .events
 
 An [`EventTarget`](https://developer.mozilla.org/en-US/docs/Web/API/EventTarget) that dispatches a `change` event whenever the config changes. This is what `.onDidChange()` and `.onDidAnyChange()` listen on, and it is there if you want to listen directly:
@@ -699,6 +723,12 @@ config.store = {
 #### .path
 
 Get the path to the config file.
+
+#### .lastUpdate
+
+Type: `number`
+
+The time in milliseconds of the last change to the store's data made through this instance. Read-only.
 
 #### .load()
 

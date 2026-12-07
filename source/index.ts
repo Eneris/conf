@@ -863,10 +863,9 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	}
 
 	/**
-	Timestamp of the last successful update of this instance's configuration.
+	Timestamp in milliseconds of the last change to this instance's data.
 
-	This value is refreshed whenever the underlying store is written or
-	updated (for example, after persisting configuration changes to disk).
+	It is set when the store is created and on every change made through this instance, before the change is written to disk.
 	*/
 	get lastUpdate() {
 		return this.#lastUpdate;
