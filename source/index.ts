@@ -10,9 +10,10 @@ import {
 	hasProperty,
 	setProperty,
 	deleteProperty,
+	stringifyPath,
 } from 'dot-prop';
 import envPaths from 'env-paths';
-import {Ajv2020 as Ajv, type ValidateFunction as AjvValidateFunction} from 'ajv/dist/2020.js';
+import {Ajv2020 as Ajv, type ValidateFunction as AjvValidateFunction, type ErrorObject} from 'ajv/dist/2020.js';
 import ajvFormatsModule from 'ajv-formats';
 import debounceFn from 'debounce-fn';
 import {type JSONSchema} from 'json-schema-typed';
@@ -27,7 +28,7 @@ import {
 	type Schema,
 } from './types.js';
 import {planMigrations} from './migrations.js';
-import {Persistence, type StoredData} from './persistence.js';
+import {Persistence, type StoredData, isDecryptionFailure} from './persistence.js';
 import {type Steps, runAsync, runSync} from './steps.js';
 
 const createPlainObject = <T = Record<string, unknown>>(): T => Object.create(null);
@@ -76,6 +77,58 @@ function defer<P = unknown>() {
 const INTERNAL_KEY = '__internal__';
 const MIGRATION_KEY = `${INTERNAL_KEY}.migrations.version`;
 
+const formatSchemaViolation = (errors: ErrorObject[]): string => 'Config schema violation: ' + errors.map(({instancePath, message = ''}) => `\`${instancePath.slice(1)}\` ${message}`).join('; ');
+
+// The default at `keyPath`, from own properties only: the path comes from the file data, and nested defaults inherit from `Object.prototype`
+const getOwnDefaultValue = (defaultValues: unknown, keyPath: string[]): unknown => {
+	const parent = keyPath.length === 1 ? defaultValues : getProperty(defaultValues, keyPath.slice(0, -1));
+	const key = keyPath.at(-1)!;
+
+	return parent !== null && typeof parent === 'object' && Object.hasOwn(parent, key) ? (parent as Record<string, unknown>)[key] : undefined;
+};
+
+// The paths that a repair of loaded data resets for the schema errors, in error order: per error the failed property, or the key it misses or must not have. An error inside an array item gives the path of that item, in the innermost array when arrays are nested.
+// A path that another path already covers is left out. `undefined` when an error is not tied to one property: at the root or in the internal data.
+const getSchemaResetPaths = (errors: ErrorObject[], data: unknown, defaultValues: unknown): string[][] | undefined => {
+	const paths: string[][] = [];
+
+	for (const {instancePath, params, propertyName} of errors) {
+		const {
+			additionalProperty,
+			unevaluatedProperty,
+			missingProperty,
+			propertyName: rejectedPropertyName,
+		} = params as Partial<Record<'additionalProperty' | 'unevaluatedProperty' | 'missingProperty' | 'propertyName', string>>;
+		// `instancePath` is a JSON Pointer
+		const segments = instancePath.split('/').slice(1).map(segment => segment.replaceAll('~1', '/').replaceAll('~0', '~'));
+		// A key that `propertyNames` rejects is reported at its object: the error of the subschema names it in `propertyName`, the `propertyNames` error in its params
+		const extraKey = additionalProperty ?? unevaluatedProperty ?? propertyName ?? rejectedPropertyName;
+
+		if (extraKey !== undefined) {
+			segments.push(extraKey);
+		} else if (missingProperty !== undefined && isExist(getOwnDefaultValue(defaultValues, [...segments, missingProperty]))) {
+			// Without a default for the missing key, the object that misses it is reset
+			segments.push(missingProperty);
+		}
+
+		// The last segment is left out: an error on an array itself resets that array like any property
+		const arrayIndex = segments.slice(0, -1).findLastIndex((_segment, index) => Array.isArray(getProperty(data, segments.slice(0, index + 1))));
+		const keyPath = arrayIndex === -1 ? segments : segments.slice(0, arrayIndex + 2);
+
+		if (keyPath.length === 0 || keyPath[0] === INTERNAL_KEY) {
+			return undefined;
+		}
+
+		paths.push(keyPath);
+	}
+
+	// Whether `ancestor` is `keyPath` itself or one of its parents
+	const isWithin = (keyPath: string[], ancestor: string[]): boolean => ancestor.length <= keyPath.length && ancestor.every((segment, index) => segment === keyPath[index]);
+
+	// Of identical paths the first is kept
+	return paths.filter((keyPath, index) => paths.every((other, otherIndex) => otherIndex === index || !isWithin(keyPath, other) || (other.length === keyPath.length && otherIndex > index)));
+};
+
 // Holds the store whose async `load()` the current code runs in, migration hooks and callbacks included.
 // Until that load finishes, only this code can change the staged data.
 const loadScope = new AsyncLocalStorage<unknown>();
@@ -110,8 +163,10 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	#loadPromise?: Promise<void>;
 	// A callback that outlives the load stays in `loadScope`, so the scope alone does not tell whether the load still runs.
 	#isLoading = false;
-	// Async mode: whether `load()` has read the data. Every caller can read the store from then on, also while the migrations run. A failed load takes it back.
-	#isDataLoaded = false;
+	// Sync mode with `onLoadFailure`: the constructor holds back the writes of its load until the store is loaded or reset
+	#isHoldingWrites = false;
+	// The schema violation that the last load or read repaired, until it is handed to `onSchemaViolation`
+	#schemaViolation?: {error: Error; resetKeys: string[] | undefined};
 
 	constructor(partialOptions: Readonly<Partial<Options<T>>> = {}) {
 		const options = this.#prepareOptions(partialOptions);
@@ -128,9 +183,15 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		}
 
 		this.#loaded.resolve(this);
+		this.#checkDefaults();
 
-		// Sync mode does not await what a migration returns
-		runSync(this.#initializeStore(options));
+		if (options.onLoadFailure) {
+			this.#initializeOrResetSync(options);
+		} else {
+			// Sync mode does not await what a migration returns
+			runSync(this.#initializeStore(options));
+			this.#reportSchemaViolation();
+		}
 
 		if (options.watch) {
 			this._watch();
@@ -162,21 +223,21 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	It does not start the load. Until something calls `load()`, it stays pending. In sync mode it is already resolved.
 	*/
 	get whenLoaded(): Promise<Conf<T>> {
-		return loadScope.getStore() === this && this.#isLoading ? Promise.resolve(this) : this.#loaded.promise;
+		return this.#isInOwnLoad ? Promise.resolve(this) : this.#loaded.promise;
 	}
 
 	/**
-	Load the store from disk. Required in async mode before anything else: reading or watching the store throws until the data is read, and changing it throws until the returned promise resolves, except in the store's own migrations.
+	Load the store from disk. Required in async mode before anything else: reading, watching or changing the store throws until the returned promise resolves, except in the store's own migrations.
 
 	When the load wrote anything, migration bookkeeping included, it dispatches one `change` event once it resolves.
 
-	All calls share one load. The promise rejects when the file cannot be read or a migration fails. The store then stays unusable.
+	All calls share one load. The promise rejects when the file cannot be read, decrypted or deserialized, or a migration fails. The store then stays unusable, unless `onLoadFailure` is set, which resets the store and lets the load resolve. Defaults that break the schema reject the load in any case.
 
 	In sync mode the constructor has already loaded the store, so this resolves right away.
 	*/
 	async load(): Promise<void> {
 		// The store's own `load()` (a migration or hook) works on the staged data already. Awaiting the load from there would never settle.
-		if (this.#loaded.isResolved || (loadScope.getStore() === this && this.#isLoading)) {
+		if (this.#loaded.isResolved || this.#isInOwnLoad) {
 			return;
 		}
 
@@ -193,15 +254,23 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	*/
 	async flush(): Promise<void> {
 		if (!this.#loaded.isResolved) {
-			if (loadScope.getStore() === this && this.#isLoading) {
+			if (this.#isInOwnLoad) {
 				throw new Error('`flush()` cannot be used inside the store\'s own `load()`. The changes of a migration are written when the load finishes.');
 			}
 
 			try {
 				await this.#loadPromise;
 			} catch {
-				// The caller of `load()` gets the error. What the failed load kept is written below.
+				// The caller of `load()` gets the error. What the failed load kept is written below, but a failed reset of `onLoadFailure` keeps the old file.
+				if (this.#options.onLoadFailure) {
+					return;
+				}
 			}
+		}
+
+		// A sync load with `onLoadFailure` holds its changes back and writes them when it finishes
+		if (this.#isHoldingWrites) {
+			return;
 		}
 
 		await this.#persistence.flush();
@@ -212,11 +281,13 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			throw new Error('`clearCache()` is not supported in async mode.');
 		}
 
-		if (this.#persistence.hasWaitingWrite) {
+		// A change that is not on disk yet, because it waits for `writeTimeout` or its write failed, must not be dropped by a re-read
+		if (this.#persistence.hasUnwrittenChanges) {
 			return;
 		}
 
 		this._read();
+		this.#reportSchemaViolation();
 	}
 
 	/**
@@ -531,10 +602,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	```
 	*/
 	get store(): T {
-		// Once the load has read the data, every caller can read it, also while the migrations change it
-		if (!this.#isDataLoaded) {
-			this.#assertLoaded();
-		}
+		this.#assertLoaded();
 
 		if (!this.#cache) {
 			this._read();
@@ -648,11 +716,11 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	/**
 	Write the data to disk without waiting for `writeTimeout`.
 
-	In sync mode the file is written before this returns. In async mode this only requests the write, behind any write in flight, and returns at once: await `flush()` to know when the data is on disk. Nothing is requested when the disk is already up to date.
+	In sync mode the file is written before this returns, and a failure is thrown, or logged with `onLoadFailure`. In async mode this only requests the write, behind any write in flight, and returns at once: await `flush()` to know when the data is on disk. Nothing is requested when the disk is already up to date.
 	*/
 	writeToDisk(): void {
-		// Before an async `load()` has finished there is nothing to write: what it stages is written when it finishes.
-		if (this.#loaded.isResolved) {
+		// Before a load has finished there is nothing to write: what it stages is written when it finishes. This covers an async `load()` and a sync load with `onLoadFailure`, which holds its changes back.
+		if (this.#loaded.isResolved && !this.#isHoldingWrites) {
 			this.#persistence.writeNow();
 		}
 	}
@@ -714,9 +782,7 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			return;
 		}
 
-		const errors = this.#validator.errors
-			.map(({instancePath, message = ''}) => `\`${instancePath.slice(1)}\` ${message}`);
-		throw new Error('Config schema violation: ' + errors.join('; '));
+		throw new Error(formatSchemaViolation(this.#validator.errors));
 	}
 
 	private _ensureDirectory(): void {
@@ -730,21 +796,24 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	}
 
 	private _setCacheFromFile(data: T, shouldValidate: boolean): void {
-		if (shouldValidate) {
-			this._validate(data);
-		}
+		const repaired = shouldValidate ? this.#repairSchemaViolation(data) : undefined;
 
-		this.#cache = Object.assign(createPlainObject(), data);
+		this.#cache = Object.assign(createPlainObject(), repaired ?? data);
 		// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
 		this.#internalBackup = this.#cache[INTERNAL_KEY] ?? undefined;
+
+		// The repaired data replaces the file like any change
+		if (repaired) {
+			this._write(this.#cache);
+		}
 	}
 
-	// The `clearInvalidConfig` option: a JSON parsing error or a schema validation error means an empty store
+	// The `clearInvalidConfig` option: a JSON parsing error or a failed decryption means an empty store. A schema violation is repaired instead.
 	private _shouldClearInvalidConfig(error: unknown): boolean {
 		const errorInstance = error as Partial<Error>;
 
 		return Boolean(this.#options.clearInvalidConfig)
-			&& (errorInstance.name === 'SyntaxError' || Boolean(errorInstance.message?.startsWith('Config schema violation:')));
+			&& (errorInstance.name === 'SyntaxError' || isDecryptionFailure(error));
 	}
 
 	private _write(value: T): void {
@@ -755,8 +824,8 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		this.#lastUpdate = Date.now();
 		this.#persistence.markChanged();
 
-		// What an async `load()` stages stays in memory until the load finishes
-		if (this.#loaded.isResolved) {
+		// What a load stages stays in memory until the load finishes: always in async mode, with `onLoadFailure` in sync mode
+		if (this.#loaded.isResolved && !this.#isHoldingWrites) {
 			this.#persistence.scheduleWrite();
 		}
 	}
@@ -764,8 +833,9 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 	private _watch(): void {
 		this._ensureDirectory();
 
+		// On Linux `fs.watchFile` reports a missing file at once, so the file is created first. It gets the data in memory, which stays as it is.
 		if (!fs.existsSync(this.path)) {
-			this._write(createPlainObject<T>());
+			this.#persistence.writeNow();
 		}
 
 		// Use fs.promises.watch on Windows and macOS, fs.watchFile on Linux for better reliability
@@ -883,7 +953,12 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 			...partialOptions,
 			// The encryption hooks are async, so a store with encryption is always async
 			mode: partialOptions.encryption ? 'async' : (partialOptions.mode ?? 'sync'),
+			schemaRepairPasses: partialOptions.schemaRepairPasses ?? 3,
 		};
+
+		if (!Number.isSafeInteger(options.schemaRepairPasses) || options.schemaRepairPasses! < 1) {
+			throw new TypeError('The `schemaRepairPasses` option must be a positive integer.');
+		}
 
 		if (options.mode === 'async' && options.watch) {
 			throw new Error('The `watch` option is not supported in async mode.');
@@ -993,17 +1068,36 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		this.#cache = createPlainObject();
 	}
 
+	// Defaults that break the schema fail the load, even when the file overrides them. Keys they leave out are not checked, so a missing required key and an error of the root object, other than a key it must not have, do not count.
+	// Runs before the file is read and repaired, so that the load fails with the violation of the defaults whatever the file holds
+	#checkDefaults(): void {
+		// A copy is validated, as `useDefaults` fills in the validated object
+		if (!this.#validator || Object.keys(this.#defaultValues).length === 0 || this.#validator(structuredClone(this.#defaultValues))) {
+			return;
+		}
+
+		const fatalErrors = this.#validator.errors!.filter(({keyword, instancePath, params, propertyName}) => keyword !== 'required' && keyword !== 'dependentRequired'
+			&& (instancePath !== '' || 'additionalProperty' in params || 'unevaluatedProperty' in params || propertyName !== undefined || 'propertyName' in params));
+		if (fatalErrors.length > 0) {
+			throw new Error(formatSchemaViolation(fatalErrors));
+		}
+	}
+
 	// A generator for the sake of `#runMigrations()`.
 	* #initializeStore(options: Partial<Options<T>>): Generator<unknown, void, undefined> {
 		if (options.migrations ?? options.initMigration) {
 			yield * this.#runMigrations(options);
-			this._validate(this.store);
+			const repaired = this.#repairSchemaViolation(this.store);
+			if (repaired) {
+				this.store = repaired;
+			}
+
 			return;
 		}
 
 		const fileStore = this.store;
-		const storeWithDefaults = Object.assign(createPlainObject(), this.#defaultValues, fileStore);
-		this._validate(storeWithDefaults);
+		let storeWithDefaults = Object.assign(createPlainObject(), this.#defaultValues, fileStore);
+		storeWithDefaults = this.#repairSchemaViolation(storeWithDefaults) ?? storeWithDefaults;
 		try {
 			assert.deepStrictEqual(fileStore, storeWithDefaults);
 		} catch {
@@ -1087,28 +1181,47 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 
 	async #load(): Promise<void> {
 		this.#isLoading = true;
+		let loadFailure: {error: unknown} | undefined;
 
 		try {
+			this.#checkDefaults();
 			// Data that migrations still have to fix is not validated
 			await runAsync(this.#readStore(!this.#options.migrations));
-			this.#isDataLoaded = true;
 			await runAsync(this.#initializeStore(this.#options));
 		} catch (error: unknown) {
-			// Before the write: a callback that outlives the failed load must not change the data that write or a later one puts on disk.
-			this.#isLoading = false;
-			this.#isDataLoaded = false;
+			if (!this.#options.onLoadFailure) {
+				// Before the write: a callback that outlives the failed load must not change the data that write or a later one puts on disk.
+				this.#isLoading = false;
 
-			// A failed migration keeps the migrations that completed before it. They still have to reach the disk.
-			if (this.hasUnwrittenChanges) {
-				await this.#persistence.flush();
+				// A failed migration keeps the migrations that completed before it. They still have to reach the disk.
+				if (this.hasUnwrittenChanges) {
+					await this.#persistence.flush();
+				}
+
+				this.#loaded.reject(error);
+				throw error;
 			}
 
-			this.#loaded.reject(error);
-			throw error;
+			try {
+				await runAsync(this.#resetStore());
+			} catch (resetError: unknown) {
+				// A failed reset writes nothing, not even the migrations that completed before the load failed, so the file stays as it was
+				this.#isLoading = false;
+				this.#loaded.reject(resetError);
+				throw resetError;
+			}
+
+			loadFailure = {error};
 		}
 
 		this.#isLoading = false;
 		this.#loaded.resolve(this);
+
+		if (loadFailure) {
+			this.#runCallback('onLoadFailure', () => this.#options.onLoadFailure?.(loadFailure.error));
+		}
+
+		this.#reportSchemaViolation();
 
 		if (!this.hasUnwrittenChanges) {
 			return;
@@ -1119,9 +1232,140 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		this.triggerChangeEvent();
 	}
 
+	// Sync mode with `onLoadFailure`: loads the store, or resets it when the load fails. The writes are held back until then, so that a failed write never counts as a failed load and a failed reset writes nothing. A failure of the write is logged.
+	#initializeOrResetSync(options: Partial<Options<T>>): void {
+		this.#isHoldingWrites = true;
+		let loadFailure: {error: unknown} | undefined;
+
+		try {
+			runSync(this.#initializeStore(options));
+		} catch (error: unknown) {
+			// A failed reset is thrown from the constructor
+			runSync(this.#resetStore());
+			loadFailure = {error};
+		}
+
+		this.#isHoldingWrites = false;
+		void this.#persistence.flush();
+
+		if (loadFailure) {
+			this.#runCallback('onLoadFailure', () => this.#options.onLoadFailure?.(loadFailure.error));
+		}
+
+		this.#reportSchemaViolation();
+	}
+
+	// `onLoadFailure`: starts the store over as if it had no file. The defaults apply, the project version is recorded and `initMigration` runs, but no versioned migration runs again.
+	* #resetStore(): Generator<unknown, void, undefined> {
+		this.#cache = createPlainObject();
+		// The old file's internal data must not come back through the `store` setter
+		this.#internalBackup = undefined;
+		this.#isNewStore = true;
+		// The old file must be replaced, also when the new store writes nothing of its own, such as one without defaults or migrations. A file that still cannot be loaded would fail at every start.
+		this.#persistence.markChanged();
+
+		// Defaults that break the schema fail the reset as well
+		this.#checkDefaults();
+		yield * this.#initializeStore(this.#options);
+	}
+
+	// Runs the `onLoadFailure` or `onSchemaViolation` callback once the store is loaded. An error of the callback is logged, so that the load still succeeds.
+	#runCallback(name: 'onLoadFailure' | 'onSchemaViolation', callback: () => void): void {
+		try {
+			callback();
+		} catch (callbackError: unknown) {
+			console.error(`The \`${name}\` callback failed`, callbackError);
+		}
+	}
+
+	// Loaded data that fails the schema: resets each failed property to its default or deletes it, and removes a malformed item from its array. A pass can uncover new errors, such as a missing required property after a delete, so the repair runs up to `schemaRepairPasses` passes. When an error belongs to no single property, or the data is still invalid after them, the whole store starts from the defaults, and only the internal data is kept.
+	// Returns the repaired data, which is a copy of `data` unless the whole store was reset, or `undefined` when `data` is valid. Throws the violation when even the defaults fail the schema.
+	#repairSchemaViolation(data: unknown): T | undefined {
+		let violation: Error;
+		try {
+			this._validate(data);
+			return undefined;
+		} catch (error: unknown) {
+			violation = error as Error;
+		}
+
+		const validator = this.#validator!;
+		// A copy is repaired: `data` can hold the arrays of the defaults themselves, which the removal of an item must not change. Every pass repairs the same copy.
+		data = structuredClone(data);
+		// The reset keys of every pass, in pass order
+		const resetKeys: string[] = [];
+
+		for (let pass = 0; pass < this.#options.schemaRepairPasses!; pass++) {
+			const resetPaths = getSchemaResetPaths(validator.errors!, data, this.#defaultValues);
+
+			if (!resetPaths) {
+				break;
+			}
+
+			// The malformed array items, each as its array and its index there
+			const malformedItems: Array<[unknown[], number]> = [];
+
+			for (const keyPath of resetPaths) {
+				const parent: unknown = getProperty(data, keyPath.slice(0, -1));
+
+				if (Array.isArray(parent)) {
+					malformedItems.push([parent, Number(keyPath.at(-1))]);
+				} else {
+					const defaultValue = getOwnDefaultValue(this.#defaultValues, keyPath);
+
+					if (isExist(defaultValue)) {
+						setProperty(data as T, keyPath, structuredClone(defaultValue));
+					} else {
+						deleteProperty(data as T, keyPath);
+					}
+				}
+			}
+
+			// A malformed item is removed from its array and never replaced by a default. From the highest index down, so that the indices of the items still to remove stay valid.
+			for (const [array, index] of malformedItems.toSorted(([, first], [, second]) => second - first)) {
+				array.splice(index, 1);
+			}
+
+			resetKeys.push(...resetPaths.map(keyPath => stringifyPath(keyPath)));
+
+			if (validator(data)) {
+				this.#schemaViolation = {error: violation, resetKeys};
+				return data as T;
+			}
+		}
+
+		// A fresh object, as `data` may not be an object at all
+		const store: Record<string, unknown> = Object.assign(createPlainObject(), structuredClone(this.#defaultValues));
+		if (hasProperty(data as T, INTERNAL_KEY)) {
+			store[INTERNAL_KEY] = getProperty(data, INTERNAL_KEY);
+		}
+
+		if (!validator(store)) {
+			throw violation;
+		}
+
+		this.#schemaViolation = {error: violation, resetKeys: undefined};
+		return store as T;
+	}
+
+	// Hands the schema violation that the load or read repaired to `onSchemaViolation`
+	#reportSchemaViolation(): void {
+		const violation = this.#schemaViolation;
+		this.#schemaViolation = undefined;
+
+		if (violation) {
+			this.#runCallback('onSchemaViolation', () => this.#options.onSchemaViolation?.(violation));
+		}
+	}
+
+	// Whether the caller runs inside the store's own `load()` while it still runs, such as in a migration
+	get #isInOwnLoad(): boolean {
+		return loadScope.getStore() === this && this.#isLoading;
+	}
+
 	// The store's own `load()` is let through: it works on the data it stages.
 	#assertLoaded(): void {
-		if (!this.#loaded.isResolved && !(loadScope.getStore() === this && this.#isLoading)) {
+		if (!this.#loaded.isResolved && !this.#isInOwnLoad) {
 			throw new Error('The store is not loaded yet. Await `load()` before you use it.');
 		}
 	}

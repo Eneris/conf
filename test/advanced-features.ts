@@ -1,4 +1,4 @@
-/* eslint-disable no-new, @typescript-eslint/no-empty-function -- Tests construct stores only for their side effects and pass no-op callbacks */
+/* eslint-disable no-new, @typescript-eslint/no-empty-function, @typescript-eslint/naming-convention -- Tests construct stores only for their side effects, pass no-op callbacks, and write the `__internal__` key of the file */
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import {setTimeout} from 'node:timers/promises';
 import {inspect} from 'node:util';
 import {pEvent} from 'p-event';
-import Conf, {type Schema} from '../source/index.js';
+import Conf, {type Options, type Schema} from '../source/index.js';
 import {
 	createMigrationTest,
 	invalidDataScenarios,
@@ -46,6 +46,21 @@ const brokenWatcher = (events: Array<fs.promises.FileChangeInfo<string>>, error:
 
 // `fs.promises.watch` is used on macOS and Windows only; Linux uses `fs.watchFile`
 const isDirectoryWatcherUsed = process.platform === 'darwin' || process.platform === 'win32';
+
+// Windows and root ignore the permission bits of a directory, so there a directory cannot be made unwritable
+const canRestrictDirectory = process.platform !== 'win32' && process.getuid?.() !== 0;
+
+// Takes the write access from `directory` until the test ends. The returned function gives it back earlier.
+const makeUnwritable = (t: TestContext, directory: string): (() => void) => {
+	const restore = () => {
+		fs.chmodSync(directory, 0o755);
+	};
+
+	fs.chmodSync(directory, 0o555);
+	t.after(restore);
+
+	return restore;
+};
 
 // Records the errors that no code handled, which would crash the app
 const collectCrashes = () => {
@@ -299,6 +314,71 @@ describe('Advanced Features', () => {
 		await setTimeout(500);
 
 		assert.strictEqual(changes, 0);
+	});
+
+	// The write of the new store fails and the change stays in memory. `_watch()` must not replace that data with an empty store.
+	it('`watch` option - in sync mode with `onLoadFailure` a store whose first write failed keeps its defaults', (t: TestContext) => {
+		if (!canRestrictDirectory) {
+			return;
+		}
+
+		const logged = t.mock.method(console, 'error', () => {});
+		const cwd = createTempDirectory();
+		makeUnwritable(t, cwd);
+
+		const conf = new Conf<{a: number}>({
+			cwd,
+			watch: true,
+			defaults: {a: 1},
+			onLoadFailure() {},
+		});
+		conf._closeWatcher();
+
+		// The failed write is what this test is about
+		t.assert.ok(logged.mock.callCount() >= 1);
+		t.assert.strictEqual(conf.get('a'), 1);
+		t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+	});
+
+	// Needs the fix of `_watch()` and of `clearCache()` together: `fs.watchFile` calls its listener at once for the missing file, and the debounced `clearCache()` re-reads it
+	it('`watch` option - on Linux a store whose first write failed keeps its defaults after the watcher reports the missing file', (t: TestContext) => {
+		if (!canRestrictDirectory) {
+			return;
+		}
+
+		t.mock.timers.enable({apis: ['setTimeout']});
+		const watchFile = t.mock.method(fs, 'watchFile', () => undefined as unknown as fs.StatWatcher);
+		t.mock.method(fs, 'unwatchFile', () => {});
+		t.mock.method(console, 'error', () => {});
+		const cwd = createTempDirectory();
+		makeUnwritable(t, cwd);
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+		let conf: Conf<{a: number}>;
+		// Only the constructor reads the platform: it is put back before anything else runs
+		Object.defineProperty(process, 'platform', {...originalPlatform, value: 'linux'});
+		try {
+			conf = new Conf<{a: number}>({
+				cwd,
+				watch: true,
+				defaults: {a: 1},
+				onLoadFailure() {},
+			});
+		} finally {
+			Object.defineProperty(process, 'platform', originalPlatform);
+		}
+
+		t.assert.strictEqual(watchFile.mock.callCount(), 1);
+		t.assert.strictEqual(conf.get('a'), 1);
+
+		// What `fs.watchFile` does for a file that is missing: it calls the listener at once. The change is debounced for a second.
+		const listener = watchFile.mock.calls[0]!.arguments.at(-1) as () => void;
+		listener();
+		t.mock.timers.tick(1000);
+
+		t.assert.strictEqual(conf.get('a'), 1);
+		t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+		conf._closeWatcher();
+		t.mock.timers.reset();
 	});
 
 	it('`watch` option - a watcher that fails to start does not fail the constructor', async (t: TestContext) => {
@@ -1222,13 +1302,18 @@ describe('Advanced Features', () => {
 				count: {type: 'number', default: 1},
 				name: {type: 'string'},
 			};
+			const invalidData = JSON.stringify({count: 'many'});
+
+			// The schema violation is repaired: `count` is reset to its schema default
+			const withoutDefaults = createTempDirectory();
+			fs.writeFileSync(path.join(withoutDefaults, 'config.json'), invalidData);
+			const repaired = new Conf<Store>({cwd: withoutDefaults, mode: 'async', schema});
+			await repaired.load();
+			assert.strictEqual(repaired.get('count'), 1);
+
 			const cwd = createTempDirectory();
 			const configPath = path.join(cwd, 'config.json');
-			const invalidData = JSON.stringify({count: 'many'});
 			fs.writeFileSync(configPath, invalidData);
-
-			await assert.rejects(new Conf<Store>({cwd, mode: 'async', schema}).load(), {message: /Config schema violation/v});
-			assert.strictEqual(fs.readFileSync(configPath, 'utf8'), invalidData);
 
 			const conf = new Conf<Store>({
 				cwd,
@@ -1364,4 +1449,2149 @@ describe('Advanced Features', () => {
 			t.assert.strictEqual(conf.get('foo'), 'bar');
 		});
 	});
+});
+
+describe('A failed read or decryption is retried once', () => {
+	const modes = ['sync', 'async'] as const;
+	// Taken before any test replaces `fs.readFileSync`
+	const realReadFileSync = fs.readFileSync;
+	const encode = (data: string): Buffer => Buffer.from(Buffer.from(data).toString('base64'));
+	const decode = (data: Buffer): string => Buffer.from(data.toString(), 'base64').toString();
+	const fileError = (code: string): NodeJS.ErrnoException => Object.assign(new Error(`${code}: simulated failure`), {code});
+
+	// Fails the first `failures` reads of `filePath` with `error`. Every later read reaches the real file system. `count()` is the number of reads of `filePath`.
+	const interceptReads = (t: TestContext, mode: 'sync' | 'async', filePath: string, failures: number, error: Error) => {
+		let reads = 0;
+		const shouldFail = (file: unknown): boolean => {
+			if (file !== filePath) {
+				return false;
+			}
+
+			reads++;
+			return reads <= failures;
+		};
+
+		if (mode === 'sync') {
+			const original = fs.readFileSync;
+			t.mock.method(fs, 'readFileSync', ((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+				if (shouldFail(file)) {
+					throw error;
+				}
+
+				return Reflect.apply(original, fs, [file, ...rest]) as unknown;
+			}) as typeof fs.readFileSync);
+		} else {
+			const original = fs.promises.readFile;
+			t.mock.method(fs.promises, 'readFile', (async (file: unknown, ...rest: unknown[]) => {
+				if (shouldFail(file)) {
+					throw error;
+				}
+
+				return Reflect.apply(original, fs.promises, [file, ...rest]) as unknown;
+			}) as typeof fs.promises.readFile);
+		}
+
+		return {count: (): number => reads};
+	};
+
+	// Encryption that counts its decryptions. The first `failures` of them reject with `error`.
+	const createCountingEncryption = (failures: number, error: Error, decrypted = decode) => {
+		let decryptions = 0;
+
+		return {
+			count: (): number => decryptions,
+			encryption: {
+				encrypt: async (data: string) => encode(data),
+				async decrypt(data: Buffer): Promise<string> {
+					decryptions++;
+
+					if (decryptions <= failures) {
+						throw error;
+					}
+
+					return decrypted(data);
+				},
+			},
+		};
+	};
+
+	it('async mode - a read that fails once with `EBUSY` is retried, and `load()` resolves with the data', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const conf = new Conf({cwd, mode: 'async'});
+		fs.writeFileSync(conf.path, JSON.stringify({foo: 'bar'}));
+		const reads = interceptReads(t, 'async', conf.path, 1, fileError('EBUSY'));
+
+		await conf.load();
+
+		t.assert.strictEqual(conf.get('foo'), 'bar');
+		t.assert.strictEqual(reads.count(), 2);
+	});
+
+	it('sync mode - a read that fails once with `EBUSY` is retried, and the constructor returns with the data', (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const configPath = path.join(cwd, 'config.json');
+		fs.writeFileSync(configPath, JSON.stringify({foo: 'bar'}));
+		const reads = interceptReads(t, 'sync', configPath, 1, fileError('EBUSY'));
+
+		const conf = new Conf({cwd});
+
+		t.assert.strictEqual(conf.get('foo'), 'bar');
+		t.assert.strictEqual(reads.count(), 2);
+	});
+
+	it('a decryption that rejects once is retried, and `load()` resolves with the data', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const counting = createCountingEncryption(1, new Error('keychain is locked'));
+		const conf = new Conf({cwd, encryption: counting.encryption});
+		fs.writeFileSync(conf.path, encode(JSON.stringify({foo: 'bar'})));
+
+		await conf.load();
+
+		t.assert.strictEqual(conf.get('foo'), 'bar');
+		t.assert.strictEqual(counting.count(), 2);
+	});
+
+	it('a decryption that always rejects is tried twice, then `load()` rejects with the same error and the file is untouched', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const failure = new Error('cannot decrypt');
+		const counting = createCountingEncryption(Infinity, failure);
+		const conf = new Conf({cwd, defaults: {foo: 'bar'}, encryption: counting.encryption});
+		fs.writeFileSync(conf.path, 'not decryptable');
+
+		await t.assert.rejects(conf.load(), (error: unknown) => error === failure);
+		await conf.flush();
+
+		t.assert.strictEqual(counting.count(), 2);
+		t.assert.strictEqual(fs.readFileSync(conf.path, 'utf8'), 'not decryptable');
+	});
+
+	it('`clearInvalidConfig` - a decryption that always rejects clears the store, after two tries', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const counting = createCountingEncryption(Infinity, new Error('cannot decrypt'));
+		const conf = new Conf({
+			cwd,
+			defaults: {foo: 'bar'},
+			clearInvalidConfig: true,
+			encryption: counting.encryption,
+		});
+		fs.writeFileSync(conf.path, 'not decryptable');
+
+		await conf.load();
+
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+		t.assert.strictEqual(counting.count(), 2);
+	});
+
+	// Guard: a failed read of the file is not a decryption failure, so nothing is cleared
+	for (const mode of modes) {
+		it(`${mode} mode - \`clearInvalidConfig\` does not clear a file that cannot be read (\`EACCES\`): the error is passed on and the file is untouched`, async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			fs.writeFileSync(configPath, JSON.stringify({foo: 'bar'}));
+			const failure = fileError('EACCES');
+			interceptReads(t, mode, configPath, Infinity, failure);
+
+			// Sync mode fails in the constructor, async mode in `load()`
+			let conf: Conf<{unicorn: boolean}> | undefined;
+			const options = {
+				cwd,
+				mode,
+				defaults: {unicorn: true},
+				clearInvalidConfig: true,
+			};
+			const open = async (): Promise<void> => {
+				const created = new Conf(options);
+				conf = created;
+				await created.load();
+			};
+
+			await t.assert.rejects(open(), (error: unknown) => error === failure);
+			await conf?.flush();
+
+			// The sync read is intercepted for this path, so the file is read through the real function
+			t.assert.strictEqual(realReadFileSync(configPath, 'utf8'), JSON.stringify({foo: 'bar'}));
+		});
+	}
+
+	// Guard: only the read and the decryption are tried again
+	it('a decrypted text that is not JSON is not retried: it is decrypted once, then cleared under `clearInvalidConfig`', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const counting = createCountingEncryption(0, new Error('unused'), () => '🦄');
+		const conf = new Conf({
+			cwd,
+			defaults: {foo: 'bar'},
+			clearInvalidConfig: true,
+			encryption: counting.encryption,
+		});
+		fs.writeFileSync(conf.path, 'encrypted');
+
+		await conf.load();
+
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+		t.assert.strictEqual(counting.count(), 1);
+	});
+
+	// Reads of `filePath` in order: a given error is thrown, `undefined` reaches the real file system. Later reads reach it as well.
+	const interceptReadSequence = (t: TestContext, filePath: string, sequence: Array<Error | undefined>): void => {
+		const original = fs.promises.readFile;
+		let reads = 0;
+
+		t.mock.method(fs.promises, 'readFile', (async (file: unknown, ...rest: unknown[]) => {
+			const error = file === filePath ? sequence[reads++] : undefined;
+
+			if (error) {
+				throw error;
+			}
+
+			return Reflect.apply(original, fs.promises, [file, ...rest]) as unknown;
+		}) as typeof fs.promises.readFile);
+	};
+
+	it('`load()` rejects with the error of the second try, not the first', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const conf = new Conf({cwd, mode: 'async'});
+		fs.writeFileSync(conf.path, JSON.stringify({foo: 'bar'}));
+		const second = fileError('EIO');
+		interceptReadSequence(t, conf.path, [fileError('EBUSY'), second]);
+
+		await t.assert.rejects(conf.load(), (error: unknown) => error === second);
+	});
+
+	it('`clearInvalidConfig` - a decryption that fails, then a read that fails on the second try, is not cleared: the read error is passed on', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const counting = createCountingEncryption(Infinity, new Error('keychain is locked'));
+		const conf = new Conf({
+			cwd,
+			defaults: {foo: 'bar'},
+			clearInvalidConfig: true,
+			encryption: counting.encryption,
+		});
+		fs.writeFileSync(conf.path, 'not decryptable');
+		const second = fileError('EACCES');
+		interceptReadSequence(t, conf.path, [undefined, second]);
+
+		await t.assert.rejects(conf.load(), (error: unknown) => error === second);
+		await conf.flush();
+
+		t.assert.strictEqual(counting.count(), 1);
+		t.assert.strictEqual(fs.readFileSync(conf.path, 'utf8'), 'not decryptable');
+	});
+
+	it('`clearInvalidConfig` - a read that failed on the first try, then a decryption that fails on the second, is cleared', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const counting = createCountingEncryption(Infinity, new Error('cannot decrypt'));
+		const conf = new Conf({
+			cwd,
+			defaults: {foo: 'bar'},
+			clearInvalidConfig: true,
+			encryption: counting.encryption,
+		});
+		fs.writeFileSync(conf.path, 'not decryptable');
+		interceptReadSequence(t, conf.path, [fileError('EBUSY')]);
+
+		await conf.load();
+
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+		t.assert.strictEqual(counting.count(), 1);
+	});
+
+	// A missing file is a new store, not a failure to try again
+	for (const mode of modes) {
+		it(`${mode} mode - a missing file is read once and gives the defaults`, async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const reads = interceptReads(t, mode, configPath, 0, fileError('EBUSY'));
+			const conf = new Conf({cwd, mode, defaults: {foo: 'bar'}});
+
+			await conf.load();
+
+			t.assert.strictEqual(conf.get('foo'), 'bar');
+			t.assert.strictEqual(reads.count(), 1);
+		});
+	}
+
+	it('a read that fails once and then finds no file gives the defaults', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const conf = new Conf({cwd, mode: 'async', defaults: {foo: 'bar'}});
+		interceptReadSequence(t, conf.path, [fileError('EBUSY')]);
+
+		await conf.load();
+
+		t.assert.strictEqual(conf.get('foo'), 'bar');
+	});
+
+	it('a decryption that resolves with nothing is not tried again: it is decrypted once, and `load()` rejects with the parse error', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const counting = createCountingEncryption(0, new Error('unused'), () => undefined as unknown as string);
+		const conf = new Conf({cwd, encryption: counting.encryption});
+		fs.writeFileSync(conf.path, 'encrypted');
+
+		await t.assert.rejects(conf.load(), SyntaxError);
+
+		t.assert.strictEqual(counting.count(), 1);
+	});
+
+	// `onLoadFailure` keeps the app running: a store whose load failed is reset as a new store, then the callback hears of the error.
+	describe('`onLoadFailure`', () => {
+		const readJson = (filePath: string): unknown => JSON.parse(realReadFileSync(filePath, 'utf8'));
+		const writeFailure = (t: TestContext) => t.mock.method(fs, 'mkdirSync', () => {
+			throw fileError('EACCES');
+		});
+
+		// What `console.error` was called with, as text
+		const loggedText = (logged: {mock: {calls: Array<{arguments: unknown[]}>}}): string => inspect(logged.mock.calls.map(call => call.arguments));
+
+		it('async mode - a read that fails on both tries resets the store to the defaults, and the callback gets the error once', async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const failures: unknown[] = [];
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				defaults: {foo: 'bar'},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+			fs.writeFileSync(conf.path, JSON.stringify({foo: 'old', extra: 1}));
+			const second = fileError('EIO');
+			interceptReadSequence(t, conf.path, [fileError('EBUSY'), second]);
+
+			await conf.load();
+			await conf.whenLoaded;
+			await conf.flush();
+
+			t.assert.strictEqual(conf.isLoaded, true);
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+			t.assert.strictEqual(failures.length, 1);
+			t.assert.strictEqual(failures[0], second);
+			t.assert.deepStrictEqual(readJson(conf.path), {foo: 'bar'});
+		});
+
+		it('a decryption that rejects on both tries resets the store to the defaults, and the callback gets the error once', async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const failure = new Error('keychain is locked');
+			const counting = createCountingEncryption(Infinity, failure);
+			const failures: unknown[] = [];
+			const conf = new Conf({
+				cwd,
+				defaults: {foo: 'bar'},
+				encryption: counting.encryption,
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+			fs.writeFileSync(conf.path, 'not decryptable');
+
+			await conf.load();
+			await conf.flush();
+
+			t.assert.strictEqual(conf.isLoaded, true);
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+			t.assert.strictEqual(counting.count(), 2);
+			t.assert.strictEqual(failures.length, 1);
+			t.assert.strictEqual(failures[0], failure);
+			const encoded = fs.readFileSync(conf.path);
+			t.assert.deepStrictEqual(JSON.parse(decode(encoded)), {foo: 'bar'});
+		});
+
+		for (const mode of modes) {
+			it(`${mode} mode - a file that is not JSON resets the store without \`clearInvalidConfig\`, and the callback gets the \`SyntaxError\``, async (t: TestContext) => {
+				const cwd = createTempDirectory();
+				const failures: unknown[] = [];
+				const options = {
+					cwd,
+					mode,
+					defaults: {foo: 'bar'},
+					onLoadFailure(error: unknown) {
+						failures.push(error);
+					},
+				};
+				fs.writeFileSync(path.join(cwd, 'config.json'), '{not json');
+
+				const conf = new Conf(options);
+				await conf.load();
+				await conf.flush();
+
+				t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+				t.assert.strictEqual(failures.length, 1);
+				t.assert.ok(failures[0] instanceof SyntaxError);
+				t.assert.deepStrictEqual(readJson(conf.path), {foo: 'bar'});
+			});
+
+			// Guard: `clearInvalidConfig` runs first, and a store it clears did not fail to load
+			it(`${mode} mode - \`clearInvalidConfig\` clears a file that is not JSON, and the callback is not called`, async (t: TestContext) => {
+				const cwd = createTempDirectory();
+				const failures: unknown[] = [];
+				fs.writeFileSync(path.join(cwd, 'config.json'), '{not json');
+
+				const conf = new Conf({
+					cwd,
+					mode,
+					defaults: {foo: 'bar'},
+					clearInvalidConfig: true,
+					onLoadFailure(error) {
+						failures.push(error);
+					},
+				});
+				await conf.load();
+
+				t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+				t.assert.deepStrictEqual(failures, []);
+			});
+		}
+
+		it('async mode - a migration that throws resets the store as a new one: no migration runs again, the version is the project version, `initMigration` runs once', async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const calls: string[] = [];
+			const boom = new Error('boom');
+			const failures: unknown[] = [];
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				defaults: {foo: 'bar'},
+				migrations: {
+					'0.9.0'(store) {
+						calls.push('0.9.0');
+						store.set('fromFirst', true);
+					},
+					'1.0.0'() {
+						calls.push('1.0.0');
+						throw boom;
+					},
+				},
+				initMigration() {
+					calls.push('initMigration');
+				},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+			fs.writeFileSync(conf.path, JSON.stringify({legacy: 'value', __internal__: {migrations: {version: '0.8.0'}}}));
+
+			await conf.load();
+			await conf.flush();
+
+			t.assert.deepStrictEqual(calls, ['0.9.0', '1.0.0', 'initMigration']);
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+			t.assert.strictEqual(getMigrationVersion(conf), '1.0.0');
+			t.assert.deepStrictEqual(readJson(conf.path), {foo: 'bar', __internal__: {migrations: {version: '1.0.0'}}});
+			t.assert.strictEqual(failures.length, 1);
+			t.assert.ok(failures[0] instanceof Error);
+			t.assert.match(failures[0].message, /^Something went wrong during the migration!/v);
+			t.assert.strictEqual(failures[0].cause, boom);
+		});
+
+		it('sync mode - a read that fails on both tries gives the defaults and the constructor returns, with the callback called once', (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const failure = fileError('EIO');
+			const failures: unknown[] = [];
+			fs.writeFileSync(configPath, JSON.stringify({foo: 'old'}));
+			interceptReads(t, 'sync', configPath, 2, failure);
+
+			const conf = new Conf({
+				cwd,
+				defaults: {foo: 'bar'},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+			t.assert.deepStrictEqual(failures, [failure]);
+			t.assert.deepStrictEqual(readJson(configPath), {foo: 'bar'});
+		});
+
+		it('sync mode - a migration that throws gives the defaults and the constructor returns, with the callback called once', (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const boom = new Error('boom');
+			const failures: unknown[] = [];
+			fs.writeFileSync(path.join(cwd, 'config.json'), JSON.stringify({legacy: 'value'}));
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				defaults: {foo: 'bar'},
+				migrations: {
+					'1.0.0'() {
+						throw boom;
+					},
+				},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+			t.assert.strictEqual(getMigrationVersion(conf), '1.0.0');
+			t.assert.strictEqual(failures.length, 1);
+			t.assert.ok(failures[0] instanceof Error);
+			t.assert.strictEqual(failures[0].cause, boom);
+		});
+
+		// A sync write that fails is logged and never thrown, during the load and after it. The change stays in memory and unwritten.
+		it('sync mode - a read and a write that both fail: the constructor returns with the defaults, the failure is logged, and a later `set()` does not throw either', (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const failure = fileError('EIO');
+			const failures: unknown[] = [];
+			fs.writeFileSync(configPath, JSON.stringify({foo: 'old'}));
+			interceptReads(t, 'sync', configPath, 2, failure);
+			writeFailure(t);
+			const logged = t.mock.method(console, 'error', () => {});
+
+			const conf = new Conf({
+				cwd,
+				defaults: {foo: 'bar'},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+			t.assert.deepStrictEqual(failures, [failure]);
+			t.assert.strictEqual(logged.mock.callCount(), 1);
+			t.assert.ok(loggedText(logged).includes('EACCES'));
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			// Neither call throws: a throw fails the test
+			conf.set('foo', 'changed');
+			t.assert.strictEqual(conf.get('foo'), 'changed');
+			t.assert.strictEqual(logged.mock.callCount(), 2);
+
+			conf.writeToDisk();
+			t.assert.strictEqual(logged.mock.callCount(), 3);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+		});
+
+		it('sync mode - a readable file whose migrations cannot be written is not reset: the migrated data is served, the failure is logged, and a later `set()` does not throw', (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const failures: unknown[] = [];
+			fs.writeFileSync(path.join(cwd, 'config.json'), JSON.stringify({legacy: 'value'}));
+			writeFailure(t);
+			const logged = t.mock.method(console, 'error', () => {});
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						store.set('migrated', true);
+					},
+				},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+
+			t.assert.strictEqual(conf.get('migrated'), true);
+			t.assert.strictEqual(conf.get('legacy'), 'value');
+			t.assert.deepStrictEqual(failures, []);
+			t.assert.ok(logged.mock.callCount() >= 1);
+			t.assert.ok(loggedText(logged).includes('EACCES'));
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			const loggedBefore = logged.mock.callCount();
+			// Does not throw: a throw fails the test
+			conf.set('later', 1);
+			t.assert.strictEqual(conf.get('later'), 1);
+			t.assert.ok(logged.mock.callCount() > loggedBefore);
+		});
+
+		// Guard: without the option nothing changes in sync mode, a write that fails during the constructor throws
+		it('sync mode - without the option, a write that fails during the constructor still throws', (t: TestContext) => {
+			const cwd = createTempDirectory();
+			fs.writeFileSync(path.join(cwd, 'config.json'), JSON.stringify({legacy: 'value'}));
+			writeFailure(t);
+
+			t.assert.throws(() => new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						store.set('migrated', true);
+					},
+				},
+			}), {code: 'EACCES'});
+		});
+
+		// A reset that fails is a bug in `defaults`, the schema or `initMigration`, never a disk error. The file stays as it was.
+		for (const mode of modes) {
+			it(`${mode} mode - a reset that fails passes its error on, does not call the callback, and leaves the file untouched, also the migrations that had completed`, async (t: TestContext) => {
+				const cwd = createTempDirectory();
+				const configPath = path.join(cwd, 'config.json');
+				const original = JSON.stringify({legacy: 'value', __internal__: {migrations: {version: '0.8.0'}}});
+				fs.writeFileSync(configPath, original);
+				const failures: unknown[] = [];
+
+				const open = async (): Promise<void> => {
+					const conf = new Conf({
+						cwd,
+						mode,
+						projectVersion: '1.0.0',
+						migrations: {
+							'0.9.0'(store) {
+								store.set('fromFirst', true);
+							},
+							'1.0.0'() {
+								throw new Error('migration failed');
+							},
+						},
+						initMigration() {
+							throw new Error('init failed');
+						},
+						onLoadFailure(error) {
+							failures.push(error);
+						},
+					});
+					await conf.load();
+				};
+
+				await t.assert.rejects(open(), {message: /init failed/v});
+				t.assert.deepStrictEqual(failures, []);
+				t.assert.strictEqual(realReadFileSync(configPath, 'utf8'), original);
+			});
+		}
+
+		it('async mode - a callback that throws is logged, `load()` still resolves, and the callback sees a loaded store', async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const logged = t.mock.method(console, 'error', () => {});
+			let isLoadedInside: boolean | undefined;
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				defaults: {foo: 'bar'},
+				onLoadFailure() {
+					isLoadedInside = conf.isLoaded;
+					throw new Error('callback failed');
+				},
+			});
+			fs.writeFileSync(conf.path, '{not json');
+
+			await conf.load();
+
+			t.assert.strictEqual(isLoadedInside, true);
+			t.assert.strictEqual(conf.get('foo'), 'bar');
+			t.assert.ok(loggedText(logged).includes('callback failed'));
+		});
+
+		it('sync mode - a callback that throws is logged, and the constructor returns', (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const logged = t.mock.method(console, 'error', () => {});
+			fs.writeFileSync(path.join(cwd, 'config.json'), '{not json');
+
+			const conf = new Conf({
+				cwd,
+				defaults: {foo: 'bar'},
+				onLoadFailure() {
+					throw new Error('callback failed');
+				},
+			});
+
+			t.assert.strictEqual(conf.get('foo'), 'bar');
+			t.assert.strictEqual(logged.mock.callCount(), 1);
+			t.assert.ok(loggedText(logged).includes('callback failed'));
+		});
+
+		it('async mode - a callback that does not throw logs nothing', async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const logged = t.mock.method(console, 'error', () => {});
+			let calls = 0;
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				defaults: {foo: 'bar'},
+				onLoadFailure() {
+					calls++;
+				},
+			});
+			fs.writeFileSync(conf.path, '{not json');
+
+			await conf.load();
+			await conf.flush();
+
+			t.assert.strictEqual(calls, 1);
+			t.assert.strictEqual(logged.mock.callCount(), 0);
+		});
+
+		// A reset that failed leaves the old file as it is. A later `flush()` or `writeToDisk()` must not put the half-made reset on top of it,
+		// which is what an app's flush on quit would do.
+		it('async mode - after a reset that failed, `flush()` and `writeToDisk()` write nothing, and the file stays byte-identical', async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const original = JSON.stringify({legacy: 'value', __internal__: {migrations: {version: '0.8.0'}}});
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					'0.9.0'(store) {
+						store.set('fromFirst', true);
+					},
+					'1.0.0'() {
+						throw new Error('migration failed');
+					},
+				},
+				initMigration() {
+					throw new Error('init failed');
+				},
+				onLoadFailure() {},
+			});
+			fs.writeFileSync(conf.path, original);
+
+			await t.assert.rejects(conf.load(), {message: /init failed/v});
+			await conf.flush();
+			conf.writeToDisk();
+			await conf.flush();
+			// Longer than any `writeTimeout` of a write that was queued behind the load
+			await setTimeout(30);
+
+			t.assert.strictEqual(fs.readFileSync(conf.path, 'utf8'), original);
+			t.assert.throws(() => conf.get('legacy'), {message: /not loaded/v});
+		});
+
+		for (const mode of modes) {
+			for (const thrown of [undefined, 'plain string']) {
+				it(`${mode} mode - the load throwing ${inspect(thrown)}, which is not an Error, reaches the callback as it is`, async (t: TestContext) => {
+					const cwd = createTempDirectory();
+					const failures: unknown[] = [];
+					fs.writeFileSync(path.join(cwd, 'config.json'), '{}');
+
+					const conf = new Conf({
+						cwd,
+						mode,
+						deserialize() {
+							// eslint-disable-next-line @typescript-eslint/only-throw-error -- The case under test is a thrown value that is no Error
+							throw thrown;
+						},
+						onLoadFailure(error) {
+							failures.push(error);
+						},
+					});
+					await conf.load();
+
+					t.assert.deepStrictEqual(failures, [thrown]);
+				});
+			}
+		}
+
+		it('async mode - concurrent `load()` calls and a waiting `whenLoaded` share one reset: the callback is called once, and one `change` event follows', async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const failures: unknown[] = [];
+			const conf = new Conf({
+				cwd,
+				mode: 'async',
+				defaults: {foo: 'bar'},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+			fs.writeFileSync(conf.path, '{not json');
+			let changeEvents = 0;
+			conf.events.addEventListener('change', () => {
+				changeEvents++;
+			});
+			const waiting = conf.whenLoaded;
+
+			await Promise.all([conf.load(), conf.load()]);
+			await conf.load();
+			await waiting;
+			await conf.flush();
+
+			t.assert.strictEqual(failures.length, 1);
+			t.assert.strictEqual(changeEvents, 1);
+			t.assert.deepStrictEqual(readJson(conf.path), {foo: 'bar'});
+		});
+
+		// The reset data replaces the old file (documented), also when the reset store has nothing to write on its own: no defaults, no migrations
+		for (const mode of modes) {
+			it(`${mode} mode - a store with no defaults and no migrations still replaces the file that could not be loaded`, async (t: TestContext) => {
+				const cwd = createTempDirectory();
+				const failures: unknown[] = [];
+				fs.writeFileSync(path.join(cwd, 'config.json'), '{not json');
+
+				const conf = new Conf({
+					cwd,
+					mode,
+					onLoadFailure(error) {
+						failures.push(error);
+					},
+				});
+				await conf.load();
+				await conf.flush();
+
+				t.assert.strictEqual(failures.length, 1);
+				t.assert.deepStrictEqual(conf.store, createNullProtoObject({}));
+				// A file that still cannot be parsed would fail, and be reported, at every start
+				t.assert.deepStrictEqual(readJson(conf.path), {});
+			});
+		}
+
+		it('sync mode - the writes of the load are held until the constructor has finished, and later writes are made at once', (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const original = JSON.stringify({legacy: 'value'});
+			fs.writeFileSync(configPath, original);
+			let fileInsideMigration: string | undefined;
+			let isLoadedInsideMigration: boolean | undefined;
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						store.set('migrated', true);
+						fileInsideMigration = realReadFileSync(configPath, 'utf8');
+						isLoadedInsideMigration = store.isLoaded;
+					},
+				},
+				onLoadFailure() {},
+			});
+
+			t.assert.strictEqual(fileInsideMigration, original);
+			t.assert.strictEqual(isLoadedInsideMigration, true);
+			t.assert.deepStrictEqual(readJson(configPath), {legacy: 'value', migrated: true, __internal__: {migrations: {version: '1.0.0'}}});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+			conf.set('later', 1);
+
+			t.assert.deepStrictEqual(readJson(configPath), {
+				legacy: 'value',
+				migrated: true,
+				later: 1,
+				__internal__: {migrations: {version: '1.0.0'}},
+			});
+		});
+
+		// The `writeTimeout` timer is a write too: a throw from it would be an uncaught exception that ends the app
+		it('sync mode - a write that the `writeTimeout` timer makes and that fails is logged, not thrown', (t: TestContext) => {
+			t.mock.timers.enable({apis: ['setTimeout']});
+			const cwd = createTempDirectory();
+			fs.writeFileSync(path.join(cwd, 'config.json'), JSON.stringify({foo: 'bar'}));
+			const conf = new Conf({
+				cwd,
+				writeTimeout: 100,
+				onLoadFailure() {},
+			});
+			writeFailure(t);
+			const logged = t.mock.method(console, 'error', () => {});
+
+			// Written at once, which fails and starts the timer. The second change waits for it.
+			conf.set('count', 1);
+			conf.set('count', 2);
+			t.assert.strictEqual(logged.mock.callCount(), 1);
+
+			t.mock.timers.tick(100);
+
+			t.assert.strictEqual(logged.mock.callCount(), 2);
+			t.assert.ok(loggedText(logged).includes('EACCES'));
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+			t.assert.strictEqual(conf.get('count'), 2);
+			t.mock.timers.reset();
+		});
+
+		// A change that is not on disk yet stays in memory: `clearCache()` must not bring back the older file, and the next write retries
+		it('sync mode - `clearCache()` keeps a change whose write failed, and `flush()` writes it once the directory is writable again', async (t: TestContext) => {
+			if (!canRestrictDirectory) {
+				return;
+			}
+
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			fs.writeFileSync(configPath, JSON.stringify({a: 1}));
+			const conf = new Conf<{a: number}>({cwd, onLoadFailure() {}});
+			const restore = makeUnwritable(t, cwd);
+			const logged = t.mock.method(console, 'error', () => {});
+
+			conf.set('a', 2);
+			t.assert.strictEqual(logged.mock.callCount(), 1);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			conf.clearCache();
+
+			t.assert.strictEqual(conf.get('a'), 2);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			restore();
+			await conf.flush();
+
+			t.assert.deepStrictEqual(readJson(configPath), {a: 2});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+		});
+
+		// A failed reset passes its error on and leaves the file untouched. A migration that writes inside the load must not break that.
+		for (const [name, write] of [
+			['`writeToDisk()`', (store: Conf) => {
+				store.writeToDisk();
+			}],
+			['`flush()`', (store: Conf) => {
+				void store.flush();
+			}],
+		] as const) {
+			it(`sync mode - a migration that calls ${name} and then throws, followed by a failed reset, leaves the file untouched`, (t: TestContext) => {
+				const cwd = createTempDirectory();
+				const configPath = path.join(cwd, 'config.json');
+				const original = JSON.stringify({old: true, __internal__: {migrations: {version: '0.0.1'}}});
+				fs.writeFileSync(configPath, original);
+				const failures: unknown[] = [];
+
+				// The error of the failed reset reaches the caller, wrapped with the text of a failed migration
+				t.assert.throws(() => {
+					new Conf({
+						cwd,
+						projectVersion: '1.0.0',
+						migrations: {
+							'1.0.0'(store) {
+								store.set('a', 1);
+								write(store);
+								throw new Error('migration failed');
+							},
+						},
+						initMigration() {
+							throw new Error('init failed');
+						},
+						onLoadFailure(error) {
+							failures.push(error);
+						},
+					});
+				}, {message: /init failed/v});
+
+				t.assert.strictEqual(realReadFileSync(configPath, 'utf8'), original);
+				t.assert.strictEqual(failures.length, 0);
+			});
+		}
+
+		// Guard: the writes a migration asks for are only held back, so they still reach the disk when the load has finished
+		it('sync mode - a migration that calls `writeToDisk()` and `flush()` and succeeds writes nothing inside the load, and its changes are on disk afterwards', (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const original = JSON.stringify({old: true});
+			fs.writeFileSync(configPath, original);
+			let fileInsideMigration: string | undefined;
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						store.set('a', 1);
+						store.writeToDisk();
+						void store.flush();
+						fileInsideMigration = realReadFileSync(configPath, 'utf8');
+					},
+				},
+				onLoadFailure() {},
+			});
+
+			t.assert.strictEqual(fileInsideMigration, original);
+			t.assert.deepStrictEqual(readJson(configPath), {old: true, a: 1, __internal__: {migrations: {version: '1.0.0'}}});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+		});
+	});
+});
+
+describe('schema repair at load', () => {
+	const modes = ['sync', 'async'] as const;
+	const readJson = (filePath: string): unknown => JSON.parse(fs.readFileSync(filePath, 'utf8'));
+	type Violation = {error: Error; resetKeys: string[] | undefined};
+
+	// Loads a store whose file is `data`, and collects what `onSchemaViolation` gets
+	const loadRepaired = async (data: unknown, options: Partial<Options<Record<string, unknown>>>) => {
+		const cwd = createTempDirectory();
+		const configPath = path.join(cwd, 'config.json');
+		fs.writeFileSync(configPath, JSON.stringify(data));
+		const violations: Violation[] = [];
+		const conf = new Conf({
+			cwd,
+			onSchemaViolation(violation) {
+				violations.push(violation);
+			},
+			...options,
+		});
+		await conf.load();
+		await conf.flush();
+
+		return {conf, configPath, violations};
+	};
+
+	for (const mode of modes) {
+		it(`${mode} mode - a top-level property of the wrong type is reset to its default, other keys stay, the file is rewritten, and the callback is called once`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({bad: 'not-a-number', good: 'kept'}, {
+				mode,
+				schema: {bad: {type: 'number', default: 1}, good: {type: 'string'}},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({bad: 1, good: 'kept'}));
+			t.assert.deepStrictEqual(readJson(configPath), {bad: 1, good: 'kept'});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['bad']]);
+			const error = violations[0]?.error;
+			t.assert.ok(error instanceof Error);
+			t.assert.match(error.message, /^Config schema violation:/v);
+		});
+	}
+
+	it('a property of the wrong type without a default is deleted', async (t: TestContext) => {
+		const {conf, configPath, violations} = await loadRepaired({bad: 'not-a-number', good: 'kept'}, {
+			schema: {bad: {type: 'number'}, good: {type: 'string'}},
+		});
+
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({good: 'kept'}));
+		t.assert.deepStrictEqual(readJson(configPath), {good: 'kept'});
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['bad']]);
+	});
+
+	it('a nested property is reset to its nested default, and its siblings stay', async (t: TestContext) => {
+		const {conf, violations} = await loadRepaired({obj: {x: 5, y: 9}}, {
+			schema: {obj: {type: 'object', properties: {x: {type: 'string'}, y: {type: 'number'}}}},
+			defaults: {obj: {x: 'd', y: 1}},
+		});
+
+		t.assert.deepStrictEqual(conf.get('obj'), {x: 'd', y: 9});
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['obj.x']]);
+	});
+
+	it('items that fail inside an array are removed one by one, and the array default is not used', async (t: TestContext) => {
+		const {conf, violations} = await loadRepaired({list: ['a', 1, 'b'], other: 1}, {
+			schema: {list: {type: 'array', items: {type: 'number'}, default: [0]}},
+		});
+
+		t.assert.deepStrictEqual(conf.get('list'), [1]);
+		t.assert.strictEqual(conf.get('other'), 1);
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[0]', 'list[2]']]);
+	});
+
+	for (const mode of modes) {
+		it(`${mode} mode - a malformed item is removed from the array, the others stay, the file is rewritten, and defaults are not used`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({list: [{id: 1}, {id: 'x'}, {id: 3}], other: 'kept'}, {
+				mode,
+				schema: {list: {type: 'array', items: {type: 'object', properties: {id: {type: 'number'}}}}},
+				defaults: {list: [{id: 9}]},
+			});
+
+			t.assert.deepStrictEqual(conf.get('list'), [{id: 1}, {id: 3}]);
+			t.assert.strictEqual(conf.get('other'), 'kept');
+			t.assert.deepStrictEqual(readJson(configPath), {list: [{id: 1}, {id: 3}], other: 'kept'});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[1]']]);
+		});
+
+		it(`${mode} mode - a malformed item is removed when the array has no default`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({list: [{id: 1}, {id: 'x'}, {id: 3}]}, {
+				mode,
+				schema: {list: {type: 'array', items: {type: 'object', properties: {id: {type: 'number'}}}}},
+			});
+
+			t.assert.deepStrictEqual(conf.get('list'), [{id: 1}, {id: 3}]);
+			t.assert.deepStrictEqual(readJson(configPath), {list: [{id: 1}, {id: 3}]});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[1]']]);
+		});
+
+		it(`${mode} mode - several malformed items of one array are removed with their original indices in the reset keys`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({list: [{id: 'a'}, {id: 2}, {id: 'b'}]}, {
+				mode,
+				schema: {list: {type: 'array', items: {type: 'object', properties: {id: {type: 'number'}}}}},
+			});
+
+			t.assert.deepStrictEqual(conf.get('list'), [{id: 2}]);
+			t.assert.deepStrictEqual(readJson(configPath), {list: [{id: 2}]});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[0]', 'list[2]']]);
+		});
+
+		it(`${mode} mode - a bad element of an array inside an array is removed from the inner array, and an unrelated key survives`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({m: [[1], [2, 'x'], [3]], other: 'kept'}, {
+				mode,
+				schema: {m: {type: 'array', items: {type: 'array', items: {type: 'number'}}}},
+			});
+
+			t.assert.deepStrictEqual(conf.get('m'), [[1], [2], [3]]);
+			t.assert.strictEqual(conf.get('other'), 'kept');
+			t.assert.deepStrictEqual(readJson(configPath), {m: [[1], [2], [3]], other: 'kept'});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['m[1][1]']]);
+		});
+
+		it(`${mode} mode - a bad element of an array in an object in an array is removed from the innermost array`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({list: [{tags: ['a', 5]}]}, {
+				mode,
+				schema: {
+					list: {
+						type: 'array',
+						items: {type: 'object', properties: {tags: {type: 'array', items: {type: 'string'}}}},
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('list'), [{tags: ['a']}]);
+			t.assert.deepStrictEqual(readJson(configPath), {list: [{tags: ['a']}]});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[0].tags[1]']]);
+		});
+
+		it(`${mode} mode - an item that misses a required key is removed`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({list: [{id: 1}, {name: 'no id'}, {id: 3}]}, {
+				mode,
+				schema: {
+					list: {
+						type: 'array',
+						items: {type: 'object', properties: {id: {type: 'number'}, name: {type: 'string'}}, required: ['id']},
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('list'), [{id: 1}, {id: 3}]);
+			t.assert.deepStrictEqual(readJson(configPath), {list: [{id: 1}, {id: 3}]});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[1]']]);
+		});
+
+		it(`${mode} mode - two errors in one item remove that item once`, async (t: TestContext) => {
+			const {conf, violations} = await loadRepaired({list: [{a: 'x', b: 'y'}, {a: 1, b: 2}]}, {
+				mode,
+				schema: {
+					list: {
+						type: 'array',
+						items: {type: 'object', properties: {a: {type: 'number'}, b: {type: 'number'}}},
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('list'), [{a: 1, b: 2}]);
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[0]']]);
+		});
+
+		it(`${mode} mode - an error in an element inside a removed item is dropped, and the item is removed`, async (t: TestContext) => {
+			// `outer[0]` fails on `name`, and `outer[0].inner[1]` fails too: only the outer item is removed and reported
+			const {conf, violations} = await loadRepaired({outer: [{name: 1, inner: [1, 'x']}, {name: 'b', inner: [2]}]}, {
+				mode,
+				schema: {
+					outer: {
+						type: 'array',
+						items: {
+							type: 'object',
+							properties: {name: {type: 'string'}, inner: {type: 'array', items: {type: 'number'}}},
+						},
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('outer'), [{name: 'b', inner: [2]}]);
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['outer[0]']]);
+		});
+
+		// Guard: an error on the array itself resets that array like any property
+		it(`${mode} mode - an array that fails \`maxItems\` is reset to its own default`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({list: [1, 2, 3], other: 'kept'}, {
+				mode,
+				schema: {
+					list: {
+						type: 'array',
+						items: {type: 'number'},
+						maxItems: 2,
+						default: [0],
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('list'), [0]);
+			t.assert.strictEqual(conf.get('other'), 'kept');
+			t.assert.deepStrictEqual(readJson(configPath), {list: [0], other: 'kept'});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list']]);
+		});
+
+		it(`${mode} mode - an array that fails \`maxItems\` is deleted when it has no default`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({list: [1, 2, 3], other: 'kept'}, {
+				mode,
+				schema: {list: {type: 'array', items: {type: 'number'}, maxItems: 2}},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({other: 'kept'}));
+			t.assert.deepStrictEqual(readJson(configPath), {other: 'kept'});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list']]);
+		});
+	}
+
+	it('an error in an array inside an array item removes only the bad element of the inner array', async (t: TestContext) => {
+		const {conf, violations} = await loadRepaired({outer: [{name: 'a', inner: [1, 'x']}, {name: 'b', inner: [2]}]}, {
+			schema: {
+				outer: {
+					type: 'array',
+					items: {
+						type: 'object',
+						properties: {name: {type: 'string'}, inner: {type: 'array', items: {type: 'number'}}},
+					},
+				},
+			},
+		});
+
+		t.assert.deepStrictEqual(conf.get('outer'), [{name: 'a', inner: [1]}, {name: 'b', inner: [2]}]);
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['outer[0].inner[1]']]);
+	});
+
+	for (const mode of modes) {
+		// Guard: the check of the defaults works on a copy, the objects the caller passed in stay as they were
+		it(`${mode} mode - a malformed item of a \`defaults\` array fails the load, and the caller's \`defaults\` object stays as passed`, async (t: TestContext) => {
+			const defaults = {list: [1, 'x', 3]};
+			const original = structuredClone(defaults);
+
+			await t.assert.rejects(loadRepaired({other: 'kept'}, {
+				mode,
+				schema: {list: {type: 'array', items: {type: 'number'}}},
+				defaults,
+			}), {message: 'Config schema violation: `list/1` must be number'});
+			t.assert.deepStrictEqual(defaults, original);
+		});
+
+		it(`${mode} mode - a malformed item of a nested \`defaults\` array fails the load, and the caller's \`defaults\` object stays as passed`, async (t: TestContext) => {
+			const defaults = {obj: {list: [1, 'x', 3]}};
+			const original = structuredClone(defaults);
+
+			await t.assert.rejects(loadRepaired({other: 'kept'}, {
+				mode,
+				schema: {
+					obj: {
+						type: 'object',
+						properties: {list: {type: 'array', items: {type: 'number'}}},
+					},
+				},
+				defaults,
+			}), {message: 'Config schema violation: `obj/list/1` must be number'});
+			t.assert.deepStrictEqual(defaults, original);
+		});
+
+		it(`${mode} mode - a malformed item of a schema \`default\` array fails the load, and the caller's schema stays as passed`, async (t: TestContext) => {
+			const schemaDefault = [1, 'x', 3];
+			const schema = {
+				list: {
+					type: 'array',
+					items: {type: 'number'},
+					default: schemaDefault,
+				},
+			} as const;
+
+			await t.assert.rejects(loadRepaired({other: 'kept'}, {mode, schema}), {message: 'Config schema violation: `list/1` must be number'});
+			t.assert.deepStrictEqual(schemaDefault, [1, 'x', 3]);
+			t.assert.deepStrictEqual(schema.list.default, [1, 'x', 3]);
+		});
+
+		// The reset that `onLoadFailure` runs checks the defaults again, fails the same way, and the load fails with that error
+		it(`${mode} mode - a malformed item in a \`defaults\` array fails the load also with \`onLoadFailure\`, which is not called, and \`defaults\` stays as passed`, async (t: TestContext) => {
+			const defaults = {list: [1, 'x', 3]};
+			const failures: unknown[] = [];
+			const violations: Violation[] = [];
+
+			await t.assert.rejects(loadRepaired({}, {
+				mode,
+				schema: {list: {type: 'array', items: {type: 'number'}}},
+				defaults,
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+				onSchemaViolation(violation) {
+					violations.push(violation);
+				},
+			}), {message: 'Config schema violation: `list/1` must be number'});
+			t.assert.deepStrictEqual(failures, []);
+			t.assert.deepStrictEqual(violations, []);
+			t.assert.deepStrictEqual(defaults, {list: [1, 'x', 3]});
+		});
+
+		// Defaults that break the schema fail the load, whatever the file holds
+		for (const data of [undefined, {}, {list: [1, 'y']}, null, {list: 'oops'}]) {
+			const file = data === undefined ? 'no file' : `a file holding \`${JSON.stringify(data)}\``;
+			it(`${mode} mode - a malformed item in a \`defaults\` array fails the load with ${file}`, async (t: TestContext) => {
+				const options = {
+					mode,
+					schema: {list: {type: 'array', items: {type: 'number'}}},
+					defaults: {list: [1, 'x', 3]},
+				} as const;
+				const load = async () => data === undefined ? new Conf({cwd: createTempDirectory(), ...options}).load() : loadRepaired(data, options);
+
+				await t.assert.rejects(load, {message: 'Config schema violation: `list/1` must be number'});
+			});
+		}
+
+		// Only the keys the defaults hold are checked: a required key they leave out may come from the file
+		it(`${mode} mode - \`defaults\` that leave out a required root key load when the file has it`, async (t: TestContext) => {
+			const {conf} = await loadRepaired({b: 2}, {
+				mode,
+				rootSchema: {required: ['a', 'b']},
+				schema: {a: {type: 'number'}, b: {type: 'number'}},
+				defaults: {a: 1},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({a: 1, b: 2}));
+		});
+
+		it(`${mode} mode - \`defaults\` that leave out a required nested key load when the file has it`, async (t: TestContext) => {
+			const {conf} = await loadRepaired({obj: {a: 3, b: 2}}, {
+				mode,
+				schema: {
+					obj: {
+						type: 'object',
+						properties: {a: {type: 'number'}, b: {type: 'number'}},
+						required: ['a', 'b'],
+					},
+				},
+				defaults: {obj: {a: 1}},
+			});
+
+			t.assert.deepStrictEqual(conf.get('obj'), {a: 3, b: 2});
+		});
+
+		// A root error that is not about a key the root must not have is no violation of the defaults
+		it(`${mode} mode - \`defaults\` that fall short of a root \`minProperties\` load when the file has the other keys`, async (t: TestContext) => {
+			const {conf} = await loadRepaired({b: 2, c: 3, d: 4}, {
+				mode,
+				rootSchema: {minProperties: 3},
+				schema: {
+					a: {type: 'number'},
+					b: {type: 'number'},
+					c: {type: 'number'},
+					d: {type: 'number'},
+				},
+				defaults: {a: 1},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({
+				a: 1,
+				b: 2,
+				c: 3,
+				d: 4,
+			}));
+		});
+
+		it(`${mode} mode - \`defaults\` with a key the root must not have fail the load`, async (t: TestContext) => {
+			await t.assert.rejects(loadRepaired({a: 2}, {
+				mode,
+				rootSchema: {additionalProperties: false},
+				schema: {a: {type: 'number'}},
+				defaults: {a: 1, extra: true},
+			}), {message: 'Config schema violation: `` must NOT have additional properties'});
+		});
+
+		it(`${mode} mode - \`defaults\` with a key the root must not have fail the load, when \`unevaluatedProperties\` forbids it`, async (t: TestContext) => {
+			await t.assert.rejects(loadRepaired({a: 2}, {
+				mode,
+				rootSchema: {unevaluatedProperties: false},
+				schema: {a: {type: 'number'}},
+				defaults: {a: 1, extra: true},
+			}), {message: 'Config schema violation: `` must NOT have unevaluated properties'});
+		});
+
+		// A root `propertyNames` error names the key it rejects, so it is no root error without a key
+		it(`${mode} mode - \`defaults\` with a key the root \`propertyNames\` rejects fail the load`, async (t: TestContext) => {
+			await t.assert.rejects(loadRepaired({a: 2}, {
+				mode,
+				rootSchema: {propertyNames: {pattern: '^[a-z]+$'}},
+				schema: {a: {type: 'number'}},
+				defaults: {a: 1, Bad: true},
+			}), {message: /^Config schema violation: .*(?:propertyName|property name|pattern)/v});
+		});
+
+		// The check of the defaults runs before the file is read and repaired, so the failed load leaves the file as it was
+		it(`${mode} mode - \`defaults\` with a key the root \`propertyNames\` rejects fail the load before the file is repaired, and the file stays as it was`, async (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const original = JSON.stringify({a: 'x'});
+			fs.writeFileSync(configPath, original);
+			const violations: Violation[] = [];
+
+			// Sync mode throws in the constructor, async mode rejects in `load()`
+			await t.assert.rejects(async () => new Conf<Record<string, unknown>>({
+				cwd,
+				mode,
+				rootSchema: {propertyNames: {pattern: '^[a-z]+$'}},
+				schema: {a: {type: 'number'}},
+				defaults: {a: 1, Bad: true},
+				onSchemaViolation(violation) {
+					violations.push(violation);
+				},
+			}).load(), {message: 'Config schema violation: `` must match pattern "^[a-z]+$"; `` property name must be valid'});
+
+			t.assert.deepStrictEqual(violations, []);
+			t.assert.strictEqual(fs.readFileSync(configPath, 'utf8'), original);
+		});
+
+		it(`${mode} mode - \`defaults\` with only keys the root \`propertyNames\` accepts load`, async (t: TestContext) => {
+			const {conf} = await loadRepaired({a: 2}, {
+				mode,
+				rootSchema: {propertyNames: {pattern: '^[a-z]+$'}},
+				schema: {a: {type: 'number'}},
+				defaults: {a: 1},
+			});
+
+			t.assert.strictEqual(conf.get('a'), 2);
+		});
+
+		// Only the fatal errors are in the message: the missing required key is left out
+		it(`${mode} mode - the violation of \`defaults\` names the wrong key and not the required key they leave out`, async (t: TestContext) => {
+			await t.assert.rejects(loadRepaired({b: 2}, {
+				mode,
+				rootSchema: {required: ['a', 'b']},
+				schema: {a: {type: 'number'}, b: {type: 'number'}},
+				defaults: {a: 'x'},
+			}), {message: 'Config schema violation: `a` must be number'});
+		});
+
+		it(`${mode} mode - a nested \`defaults\` value of the wrong type fails the load, even when the file overrides it with a valid one`, async (t: TestContext) => {
+			await t.assert.rejects(loadRepaired({obj: {a: 5}}, {
+				mode,
+				schema: {obj: {type: 'object', properties: {a: {type: 'number'}}}},
+				defaults: {obj: {a: 'x'}},
+			}), {message: 'Config schema violation: `obj/a` must be number'});
+		});
+
+		it(`${mode} mode - a \`defaults\` value of the wrong type fails the load, even when the file overrides it with a valid one`, async (t: TestContext) => {
+			await t.assert.rejects(loadRepaired({foo: 'valid'}, {
+				mode,
+				schema: {foo: {type: 'string'}},
+				defaults: {foo: 1},
+			}), {message: 'Config schema violation: `foo` must be string'});
+		});
+
+		it(`${mode} mode - a schema \`default\` of the wrong type fails the load, even when the file overrides it with a valid one`, async (t: TestContext) => {
+			await t.assert.rejects(loadRepaired({foo: 'valid'}, {
+				mode,
+				schema: {foo: {type: 'string', default: 1}},
+			}), {message: 'Config schema violation: `foo` must be string'});
+		});
+
+		it(`${mode} mode - \`defaults\` that fail the schema fail the load together with \`migrations\``, async (t: TestContext) => {
+			let calls = 0;
+			await t.assert.rejects(loadRepaired({list: [1]}, {
+				mode,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'() {
+						calls++;
+					},
+				},
+				schema: {list: {type: 'array', items: {type: 'number'}}},
+				defaults: {list: [1, 'x', 3]},
+			}), {message: 'Config schema violation: `list/1` must be number'});
+			t.assert.strictEqual(calls, 0);
+		});
+
+		it(`${mode} mode - \`defaults\` that fail the schema fail the load together with \`initMigration\``, async (t: TestContext) => {
+			await t.assert.rejects(loadRepaired({}, {
+				mode,
+				projectVersion: '1.0.0',
+				initMigration() {
+					// Not reached
+				},
+				schema: {foo: {type: 'string'}},
+				defaults: {foo: 1},
+			}), {message: 'Config schema violation: `foo` must be string'});
+		});
+
+		it(`${mode} mode - a tuple item of the wrong type is removed`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({pair: ['a', 'b']}, {
+				mode,
+				ajvOptions: {strictTuples: false},
+				schema: {
+					pair: {
+						type: 'array',
+						prefixItems: [{type: 'string'}, {type: 'number'}],
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('pair'), ['a']);
+			t.assert.deepStrictEqual(readJson(configPath), {pair: ['a']});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['pair[1]']]);
+		});
+
+		it(`${mode} mode - when every item is malformed the array becomes empty, and the array default is not used`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({list: ['a', 'b', 'c']}, {
+				mode,
+				schema: {
+					list: {
+						type: 'array',
+						items: {type: 'number'},
+						default: [9],
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('list'), []);
+			t.assert.deepStrictEqual(readJson(configPath), {list: []});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[0]', 'list[1]', 'list[2]']]);
+		});
+
+		it(`${mode} mode - removals at several depths of one array tree each hit the item they were reported for`, async (t: TestContext) => {
+			// Removing `list[1]` shifts `list[2]`, and the removals inside `list[0].tags` shift their own array
+			const {conf, configPath, violations} = await loadRepaired({list: [{tags: ['a', 5, 'b', 7]}, 'not an object', {tags: [1]}]}, {
+				mode,
+				schema: {
+					list: {
+						type: 'array',
+						items: {
+							type: 'object',
+							properties: {tags: {type: 'array', items: {type: 'string'}}},
+						},
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('list'), [{tags: ['a', 'b']}, {tags: []}]);
+			t.assert.deepStrictEqual(readJson(configPath), {list: [{tags: ['a', 'b']}, {tags: []}]});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[0].tags[1]', 'list[0].tags[3]', 'list[1]', 'list[2].tags[0]']]);
+		});
+
+		it(`${mode} mode - a nested array that fails \`maxItems\` removes the outer item that holds it`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({outer: [{inner: [1, 2, 3]}, {inner: [1]}]}, {
+				mode,
+				schema: {
+					outer: {
+						type: 'array',
+						items: {
+							type: 'object',
+							properties: {inner: {type: 'array', items: {type: 'number'}, maxItems: 2}},
+						},
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('outer'), [{inner: [1]}]);
+			t.assert.deepStrictEqual(readJson(configPath), {outer: [{inner: [1]}]});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['outer[0]']]);
+		});
+
+		// Removing items can break `minItems`: the next pass resets the array itself, here to its default
+		it(`${mode} mode - a removal that breaks \`minItems\` is repaired by a second pass that resets the array to its default`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({list: [1, 'x'], other: 'kept'}, {
+				mode,
+				schema: {list: {type: 'array', items: {type: 'number'}, minItems: 2}},
+				defaults: {list: [7, 8]},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({list: [7, 8], other: 'kept'}));
+			t.assert.deepStrictEqual(readJson(configPath), {list: [7, 8], other: 'kept'});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[1]', 'list']]);
+		});
+	}
+
+	it('sync mode - `clearCache()` on a hand-edited file with a malformed array item removes the item and calls the callback once', (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const violations: Violation[] = [];
+		const conf = new Conf({
+			cwd,
+			schema: {list: {type: 'array', items: {type: 'number'}}},
+			onSchemaViolation(violation) {
+				violations.push(violation);
+			},
+		});
+		conf.set('list', [1]);
+		fs.writeFileSync(conf.path, JSON.stringify({list: [1, 'x', 3]}));
+
+		conf.clearCache();
+
+		t.assert.deepStrictEqual(conf.get('list'), [1, 3]);
+		t.assert.deepStrictEqual(readJson(conf.path), {list: [1, 3]});
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['list[1]']]);
+	});
+
+	it('the reset keys follow the order of the schema errors, not of the file', async (t: TestContext) => {
+		const {conf, violations} = await loadRepaired({a: 'x', b: 'y'}, {
+			schema: {b: {type: 'number', default: 2}, a: {type: 'number', default: 1}},
+		});
+
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({a: 1, b: 2}));
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['b', 'a']]);
+	});
+
+	it('a key that a nested `additionalProperties: false` rejects is deleted, and nothing else', async (t: TestContext) => {
+		const {conf, violations} = await loadRepaired({obj: {a: 1, z: 2}, top: 1}, {
+			schema: {obj: {type: 'object', properties: {a: {type: 'number'}}, additionalProperties: false}},
+		});
+
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({obj: {a: 1}, top: 1}));
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['obj.z']]);
+	});
+
+	it('a missing required nested key is set from `defaults`, and without a default its parent object is reset', async (t: TestContext) => {
+		const schema = {
+			obj: {
+				type: 'object',
+				properties: {a: {type: 'string'}, b: {type: 'number'}},
+				required: ['a', 'b'],
+			},
+			other: {type: 'string'},
+		} as const;
+
+		const withDefault = await loadRepaired({obj: {b: 5}}, {schema, defaults: {obj: {a: 'x', b: 1}}});
+		t.assert.deepStrictEqual(withDefault.conf.get('obj'), {a: 'x', b: 5});
+		t.assert.deepStrictEqual(withDefault.violations.map(violation => violation.resetKeys), [['obj.a']]);
+
+		const withoutDefault = await loadRepaired({obj: {b: 5}, other: 'kept'}, {schema});
+		t.assert.deepStrictEqual(withoutDefault.conf.store, createNullProtoObject({other: 'kept'}));
+		t.assert.deepStrictEqual(withoutDefault.violations.map(violation => violation.resetKeys), [['obj']]);
+	});
+
+	// `__internal__` counts toward the root keywords when the file is read: the defaults plus `__internal__` are 2 properties
+	it('a root error resets the whole store to the defaults and keeps the recorded version, without `initMigration`', async (t: TestContext) => {
+		let calls = 0;
+		const {conf, violations} = await loadRepaired({
+			a: 1,
+			b: 2,
+			c: 3,
+			__internal__: {migrations: {version: '0.5.0'}},
+		}, {
+			rootSchema: {maxProperties: 2},
+			defaults: {a: 9},
+			projectVersion: '1.0.0',
+			initMigration() {
+				calls++;
+			},
+		});
+
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({a: 9}));
+		t.assert.strictEqual(getMigrationVersion(conf), '0.5.0');
+		t.assert.strictEqual(calls, 0);
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [undefined]);
+	});
+
+	for (const mode of modes) {
+		it(`${mode} mode - data that the migrations leave invalid is repaired after them, the version is recorded, and the migrations do not run again`, async (t: TestContext) => {
+			let calls = 0;
+			const options = {
+				mode,
+				projectVersion: '1.0.0',
+				schema: {port: {type: 'number', default: 80}},
+				migrations: {
+					'1.0.0'(store: Conf) {
+						calls++;
+						store.set('migrated', true);
+					},
+				},
+			} as const;
+			const {conf, violations} = await loadRepaired({port: '8080'}, options);
+
+			t.assert.strictEqual(conf.get('port'), 80);
+			t.assert.strictEqual(conf.get('migrated'), true);
+			t.assert.strictEqual(getMigrationVersion(conf), '1.0.0');
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['port']]);
+
+			const second = new Conf({cwd: path.dirname(conf.path), ...options});
+			await second.load();
+			t.assert.strictEqual(calls, 1);
+			t.assert.strictEqual(second.get('port'), 80);
+		});
+
+		it(`${mode} mode - a schema violation does not call \`onLoadFailure\``, async (t: TestContext) => {
+			const failures: unknown[] = [];
+			const {conf, violations} = await loadRepaired({count: 'many', name: 'kept'}, {
+				mode,
+				schema: {count: {type: 'number', default: 1}, name: {type: 'string'}},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+
+			t.assert.deepStrictEqual(failures, []);
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({count: 1, name: 'kept'}));
+			t.assert.strictEqual(violations.length, 1);
+		});
+
+		it(`${mode} mode - with \`clearInvalidConfig\` a schema violation is repaired, and the keys that passed stay`, async (t: TestContext) => {
+			const {conf, violations} = await loadRepaired({count: 'many', name: 'kept'}, {
+				mode,
+				schema: {count: {type: 'number', default: 1}, name: {type: 'string'}},
+				clearInvalidConfig: true,
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({count: 1, name: 'kept'}));
+			t.assert.strictEqual(violations.length, 1);
+		});
+
+		it(`${mode} mode - a callback that throws is logged, and the load succeeds`, async (t: TestContext) => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const {conf} = await loadRepaired({count: 'many'}, {
+				mode,
+				schema: {count: {type: 'number', default: 1}},
+				onSchemaViolation() {
+					throw new Error('callback failed');
+				},
+			});
+
+			t.assert.strictEqual(conf.get('count'), 1);
+			t.assert.strictEqual(logged.mock.callCount(), 1);
+			const loggedText = inspect(logged.mock.calls.map(call => call.arguments));
+			t.assert.ok(loggedText.includes('onSchemaViolation'));
+			t.assert.ok(loggedText.includes('callback failed'));
+		});
+
+		// Guard: nothing to repair
+		it(`${mode} mode - valid data does not call the callback`, async (t: TestContext) => {
+			const {conf, violations} = await loadRepaired({count: 3}, {
+				mode,
+				schema: {count: {type: 'number', default: 1}},
+			});
+
+			t.assert.strictEqual(conf.get('count'), 3);
+			t.assert.deepStrictEqual(violations, []);
+		});
+
+		// Guard: defaults that fail the schema cannot repair anything
+		it(`${mode} mode - \`defaults\` that fail the schema throw their own violation, not the file's, and with \`onLoadFailure\` the load fails without the callback`, async (t: TestContext) => {
+			const schema = {foo: {type: 'string'}, n: {type: 'number'}} as const;
+			const defaults = {foo: 1} as unknown as {foo: string};
+			const data = {foo: 2, n: 'x'};
+
+			await t.assert.rejects(loadRepaired(data, {mode, schema, defaults}), {message: 'Config schema violation: `foo` must be string'});
+
+			const failures: unknown[] = [];
+			await t.assert.rejects(loadRepaired(data, {
+				mode,
+				schema,
+				defaults,
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			}), {message: /^Config schema violation:/v});
+			t.assert.deepStrictEqual(failures, []);
+		});
+
+		for (const data of [null, []]) {
+			it(`${mode} mode - a file holding \`${JSON.stringify(data)}\` loads the defaults as a whole-store reset, without \`onLoadFailure\``, async (t: TestContext) => {
+				const failures: unknown[] = [];
+				const {conf, configPath, violations} = await loadRepaired(data, {
+					mode,
+					schema: {foo: {type: 'string', default: 'bar'}},
+					onLoadFailure(error) {
+						failures.push(error);
+					},
+				});
+
+				t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+				t.assert.deepStrictEqual(readJson(configPath), {foo: 'bar'});
+				t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [undefined]);
+				t.assert.deepStrictEqual(failures, []);
+			});
+		}
+	}
+
+	it('sync mode - `clearCache()` on a hand-edited invalid file repairs it instead of throwing, and calls the callback once', (t: TestContext) => {
+		const cwd = createTempDirectory();
+		const violations: Violation[] = [];
+		const conf = new Conf({
+			cwd,
+			schema: {foo: {type: 'string', default: 'bar'}},
+			onSchemaViolation(violation) {
+				violations.push(violation);
+			},
+		});
+		conf.set('foo', 'set');
+		fs.writeFileSync(conf.path, JSON.stringify({foo: 1}));
+
+		conf.clearCache();
+
+		t.assert.strictEqual(conf.get('foo'), 'bar');
+		t.assert.deepStrictEqual(readJson(conf.path), {foo: 'bar'});
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['foo']]);
+	});
+
+	it('async mode - a load that repaired dispatches one `change` event, and the callback sees a loaded store', async (t: TestContext) => {
+		const cwd = createTempDirectory();
+		fs.writeFileSync(path.join(cwd, 'config.json'), JSON.stringify({count: 'many'}));
+		let isLoadedInside: boolean | undefined;
+		const conf = new Conf({
+			cwd,
+			mode: 'async',
+			schema: {count: {type: 'number', default: 1}},
+			onSchemaViolation() {
+				isLoadedInside = conf.isLoaded;
+			},
+		});
+		let changes = 0;
+		conf.events.addEventListener('change', () => {
+			changes++;
+		});
+
+		await conf.load();
+
+		t.assert.strictEqual(changes, 1);
+		t.assert.strictEqual(isLoadedInside, true);
+		t.assert.strictEqual(conf.get('count'), 1);
+	});
+
+	it('a path inside another failed path is left out of the reset keys', async (t: TestContext) => {
+		// `obj` itself fails (`maxProperties`), and so does `obj.x`: only `obj` is reset and reported
+		const {conf, violations} = await loadRepaired({other: 'bad', obj: {x: 'bad', y: 2}}, {
+			schema: {
+				other: {type: 'number', default: 7},
+				obj: {
+					type: 'object',
+					properties: {x: {type: 'number'}, y: {type: 'number'}},
+					maxProperties: 1,
+				},
+			},
+			defaults: {obj: {y: 3}},
+		});
+
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({other: 7, obj: {y: 3}}));
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['other', 'obj']]);
+	});
+
+	it('property names with a dot, a slash or a tilde are reset at their own path, and reported with dot-prop escapes', async (t: TestContext) => {
+		// The JSON Pointer of the key `~1` is `~01`: decoding `~0` before `~1` would turn it into a slash
+		const {conf, violations} = await loadRepaired({
+			'a.b': 'bad',
+			'c/d': 'bad',
+			'~1': 'bad',
+			'e~f': 'bad',
+			ok: 1,
+		}, {
+			schema: {
+				'a.b': {type: 'number', default: 1},
+				'c/d': {type: 'number', default: 2},
+				'~1': {type: 'number', default: 3},
+				'e~f': {type: 'number', default: 4},
+			},
+		});
+
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({
+			'a.b': 1,
+			'c/d': 2,
+			'~1': 3,
+			'e~f': 4,
+			ok: 1,
+		}));
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [[String.raw`a\.b`, 'c/d', '~1', 'e~f']]);
+	});
+
+	it('a violation that one pass does not repair is repaired by the next pass', async (t: TestContext) => {
+		// With `allErrors: false` ajv reports one error, so the second failing property is found only after the first pass
+		const {conf, configPath, violations} = await loadRepaired({a: 'bad', b: 'bad', kept: 1}, {
+			ajvOptions: {allErrors: false},
+			schema: {a: {type: 'number', default: 1}, b: {type: 'number', default: 2}, kept: {type: 'number'}},
+			defaults: {a: 10},
+		});
+
+		// `a` gets the `defaults` option over the schema default, `b` its schema default, and `kept` stays
+		t.assert.deepStrictEqual(conf.store, createNullProtoObject({a: 10, b: 2, kept: 1}));
+		t.assert.deepStrictEqual(readJson(configPath), {a: 10, b: 2, kept: 1});
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['a', 'b']]);
+	});
+
+	for (const mode of modes) {
+		const profileSchema = {
+			profile: {
+				type: 'object',
+				required: ['name', 'age'],
+				properties: {name: {type: 'string'}, age: {type: 'number'}},
+			},
+			other: {type: 'number'},
+		} as const;
+
+		// The first pass deletes `profile.age`, which leaves `profile` without its required key, so the second pass deletes `profile`
+		it(`${mode} mode - a required key without a default is deleted, then its parent object in the next pass`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({profile: {name: 'x', age: 'bad'}, other: 1}, {
+				mode,
+				schema: profileSchema,
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({other: 1}));
+			t.assert.deepStrictEqual(readJson(configPath), {other: 1});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['profile.age', 'profile']]);
+		});
+
+		// Guard: one pass is enough when the default fills the key, so no second pass runs
+		it(`${mode} mode - a required key with a default is repaired in one pass, and its siblings stay`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({profile: {name: 'x', age: 'bad'}, other: 1}, {
+				mode,
+				schema: profileSchema,
+				defaults: {profile: {name: 'anon', age: 0}},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({profile: {name: 'x', age: 0}, other: 1}));
+			t.assert.deepStrictEqual(readJson(configPath), {profile: {name: 'x', age: 0}, other: 1});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['profile.age']]);
+		});
+
+		// The removal of the item breaks `minItems`, and the array has no default, so the next pass deletes it
+		it(`${mode} mode - an array that a removal leaves too short and without a default is deleted in the next pass`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({tabs: [{url: 'a'}, {title: 'b'}], other: 1}, {
+				mode,
+				schema: {
+					tabs: {type: 'array', minItems: 2, items: {type: 'object', required: ['url']}},
+					other: {type: 'number'},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({other: 1}));
+			t.assert.deepStrictEqual(readJson(configPath), {other: 1});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['tabs[1]', 'tabs']]);
+		});
+
+		// Each level requires the one below, so every pass exposes the next violation: the leaf, `a.b.c`, `a.b`, `a`
+		it(`${mode} mode - a chain that needs three passes is repaired, and the callback gets the keys of all passes once`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({a: {b: {c: 'bad'}}, other: 1}, {
+				mode,
+				schema: {
+					a: {
+						type: 'object',
+						required: ['b'],
+						properties: {b: {type: 'object', required: ['c'], properties: {c: {type: 'number'}}}},
+					},
+					other: {type: 'number'},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({other: 1}));
+			t.assert.deepStrictEqual(readJson(configPath), {other: 1});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['a.b.c', 'a.b', 'a']]);
+			t.assert.match(violations[0]!.error.message, /^Config schema violation: `a\/b\/c` must be number/v);
+		});
+
+		// Guard for the limit: the fourth pass would be needed, so the whole store is reset from the defaults and `other` is lost
+		it(`${mode} mode - a chain that needs four passes ends in a whole-store reset from the defaults`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({a: {b: {c: {d: 'bad'}}}, other: 1}, {
+				mode,
+				schema: {
+					a: {
+						type: 'object',
+						required: ['b'],
+						properties: {
+							b: {
+								type: 'object',
+								required: ['c'],
+								properties: {c: {type: 'object', required: ['d'], properties: {d: {type: 'number'}}}},
+							},
+						},
+					},
+					other: {type: 'number'},
+				},
+				defaults: {other: 2},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({other: 2}));
+			t.assert.deepStrictEqual(readJson(configPath), {other: 2});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [undefined]);
+		});
+
+		it(`${mode} mode - \`schemaRepairPasses: 1\` repairs in one pass only, so a violation that needs two ends in a whole-store reset`, async (t: TestContext) => {
+			const options = {schemaRepairPasses: 1};
+			const {conf, configPath, violations} = await loadRepaired({profile: {name: 'x', age: 'bad'}, other: 1}, {
+				...options,
+				mode,
+				schema: profileSchema,
+				defaults: {other: 2},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({other: 2}));
+			t.assert.deepStrictEqual(readJson(configPath), {other: 2});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [undefined]);
+		});
+
+		it(`${mode} mode - \`schemaRepairPasses: 4\` repairs the chain that needs four passes`, async (t: TestContext) => {
+			const options = {schemaRepairPasses: 4};
+			const {conf, violations} = await loadRepaired({a: {b: {c: {d: 'bad'}}}, other: 1}, {
+				...options,
+				mode,
+				schema: {
+					a: {
+						type: 'object',
+						required: ['b'],
+						properties: {
+							b: {
+								type: 'object',
+								required: ['c'],
+								properties: {c: {type: 'object', required: ['d'], properties: {d: {type: 'number'}}}},
+							},
+						},
+					},
+					other: {type: 'number'},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({other: 1}));
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['a.b.c.d', 'a.b.c', 'a.b', 'a']]);
+		});
+	}
+
+	for (const schemaRepairPasses of [0, -1, 1.5, NaN, '3']) {
+		it(`the \`schemaRepairPasses\` option ${inspect(schemaRepairPasses)} that is no positive integer throws a TypeError at construction`, (t: TestContext) => {
+			const options = {schemaRepairPasses: schemaRepairPasses as unknown as number};
+
+			t.assert.throws(() => new Conf({cwd: createTempDirectory(), ...options}), TypeError);
+		});
+	}
+
+	for (const mode of modes) {
+		// The file passes the schema and so do the defaults, but the merge of both does not
+		it(`${mode} mode - data that fails the schema only after the defaults are merged in is repaired`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({a: 'x'}, {
+				mode,
+				rootSchema: {maxProperties: 1},
+				defaults: {b: 'y'},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({b: 'y'}));
+			t.assert.deepStrictEqual(readJson(configPath), {b: 'y'});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [undefined]);
+		});
+
+		for (const data of ['text', 42, true]) {
+			it(`${mode} mode - a file holding the ${typeof data} \`${JSON.stringify(data)}\` loads the defaults as a whole-store reset`, async (t: TestContext) => {
+				const {conf, configPath, violations} = await loadRepaired(data, {
+					mode,
+					schema: {foo: {type: 'string', default: 'bar'}},
+				});
+
+				t.assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
+				t.assert.deepStrictEqual(readJson(configPath), {foo: 'bar'});
+				t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [undefined]);
+			});
+		}
+
+		it(`${mode} mode - the callback is not called when the repair of the defaults fails, and the load throws the violation`, async (t: TestContext) => {
+			let calls = 0;
+			await t.assert.rejects(loadRepaired({foo: 2}, {
+				mode,
+				schema: {foo: {type: 'string'}},
+				defaults: {foo: 1},
+				onSchemaViolation() {
+					calls++;
+				},
+			}), {message: /^Config schema violation:/v});
+			t.assert.strictEqual(calls, 0);
+		});
+	}
+
+	it('`watch` option - a change by another process that breaks the schema is repaired and reported', async (t: TestContext) => {
+		if (process.env.CI !== undefined && process.env.CI !== '') {
+			// File system events do not work reliably in CI
+			return;
+		}
+
+		const cwd = createTempDirectory();
+		const violations: Violation[] = [];
+		const conf = trackConf(new Conf<Record<string, unknown>>({
+			cwd,
+			watch: true,
+			schema: {foo: {type: 'string', default: 'bar'}},
+			onSchemaViolation(violation) {
+				violations.push(violation);
+			},
+		}));
+		conf.set('foo', 'set');
+
+		await setTimeout(50);
+		fs.writeFileSync(conf.path, JSON.stringify({foo: 1}));
+
+		await until(() => violations.length === 1);
+		t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['foo']]);
+		t.assert.strictEqual(conf.get('foo'), 'bar');
+		await until(() => (readJson(conf.path) as {foo: unknown}).foo === 'bar');
+
+		conf._closeWatcher();
+	});
+
+	for (const mode of modes) {
+		// A key of the file that is named like an `Object.prototype` member has no default of its own. The nested defaults object inherits that member, but it is not a default.
+		it(`${mode} mode - a rejected key named like an \`Object.prototype\` member is deleted, and the load neither fails nor calls \`onLoadFailure\``, async (t: TestContext) => {
+			const failures: unknown[] = [];
+			const {conf, configPath, violations} = await loadRepaired({obj: {a: 1, toString: 5}}, {
+				mode,
+				schema: {obj: {type: 'object', additionalProperties: false, properties: {a: {type: 'number'}}}},
+				defaults: {obj: {a: 1}},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			});
+
+			t.assert.deepStrictEqual(failures, []);
+			t.assert.deepStrictEqual(conf.get('obj'), {a: 1});
+			t.assert.deepStrictEqual(readJson(configPath), {obj: {a: 1}});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['obj.toString']]);
+		});
+
+		// Guard: the `unevaluatedProperty` param names the key to delete
+		it(`${mode} mode - a key that a nested \`unevaluatedProperties: false\` rejects is deleted`, async (t: TestContext) => {
+			const {conf, violations} = await loadRepaired({obj: {a: 1, z: 2}, top: 1}, {
+				mode,
+				schema: {obj: {type: 'object', properties: {a: {type: 'number'}}, unevaluatedProperties: false}},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({obj: {a: 1}, top: 1}));
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['obj.z']]);
+		});
+
+		// Guard: `dependentRequired` reports the missing key like `required` does
+		it(`${mode} mode - a key that a nested \`dependentRequired\` misses is set from \`defaults\``, async (t: TestContext) => {
+			const {conf, violations} = await loadRepaired({obj: {a: 1}}, {
+				mode,
+				schema: {
+					obj: {
+						type: 'object',
+						properties: {a: {type: 'number'}, b: {type: 'number'}},
+						dependentRequired: {a: ['b']},
+					},
+				},
+				defaults: {obj: {b: 7}},
+			});
+
+			t.assert.deepStrictEqual(conf.get('obj'), {a: 1, b: 7});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['obj.b']]);
+		});
+
+		// The key that `propertyNames` rejects is the reset path, not its parent: the siblings of the bad key stay
+		it(`${mode} mode - a key that a nested \`propertyNames\` rejects is deleted, and the good keys of the object and the file stay`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({sites: {good: 1, alsogood: 2, BAD: 3}, other: 'keep'}, {
+				mode,
+				schema: {
+					sites: {
+						type: 'object',
+						propertyNames: {pattern: '^[a-z]+$'},
+						additionalProperties: {type: 'number'},
+					},
+				},
+			});
+
+			t.assert.deepStrictEqual(conf.get('sites'), {good: 1, alsogood: 2});
+			t.assert.strictEqual(conf.get('other'), 'keep');
+			t.assert.deepStrictEqual(readJson(configPath), {sites: {good: 1, alsogood: 2}, other: 'keep'});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['sites.BAD']]);
+		});
+
+		it(`${mode} mode - a key that the root \`propertyNames\` rejects is deleted, and it is no whole-store reset`, async (t: TestContext) => {
+			const {conf, configPath, violations} = await loadRepaired({good: 1, keep: 2, BAD: 3}, {
+				mode,
+				rootSchema: {propertyNames: {pattern: '^[a-z]+$'}},
+			});
+
+			t.assert.deepStrictEqual(conf.store, createNullProtoObject({good: 1, keep: 2}));
+			t.assert.deepStrictEqual(readJson(configPath), {good: 1, keep: 2});
+			t.assert.deepStrictEqual(violations.map(violation => violation.resetKeys), [['BAD']]);
+		});
+
+		// Guard: defaults that break the schema fail the load with or without `onLoadFailure`, call neither callback, and write nothing
+		for (const hasOnLoadFailure of [false, true]) {
+			it(`${mode} mode - \`defaults\` that break the schema fail the load ${hasOnLoadFailure ? 'with' : 'without'} \`onLoadFailure\`, and the file stays as it was`, async (t: TestContext) => {
+				const cwd = createTempDirectory();
+				const configPath = path.join(cwd, 'config.json');
+				const original = JSON.stringify({foo: 'x', n: 'bad'});
+				fs.writeFileSync(configPath, original);
+				const failures: unknown[] = [];
+				const violations: Violation[] = [];
+
+				// Sync mode throws in the constructor, async mode rejects in `load()`
+				await t.assert.rejects(async () => new Conf<Record<string, unknown>>({
+					cwd,
+					mode,
+					schema: {foo: {type: 'string'}, n: {type: 'number'}},
+					defaults: {foo: 1},
+					...(hasOnLoadFailure && {
+						onLoadFailure(error: unknown) {
+							failures.push(error);
+						},
+					}),
+					onSchemaViolation(violation) {
+						violations.push(violation);
+					},
+				}).load(), {message: 'Config schema violation: `foo` must be string'});
+
+				t.assert.deepStrictEqual(failures, []);
+				t.assert.deepStrictEqual(violations, []);
+				t.assert.strictEqual(fs.readFileSync(configPath, 'utf8'), original);
+			});
+		}
+	}
 });

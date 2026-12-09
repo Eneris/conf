@@ -142,13 +142,32 @@ describe('Persistence', () => {
 				assert.deepStrictEqual(memory.calls, ['readFile']);
 			});
 
-			it('`read()` passes on an error other than a missing file', async () => {
+			it('`read()` passes on an error other than a missing file, after one retry', async () => {
 				const {persistence, memory, putFile} = createStore(mode);
 				putFile('{}');
 				memory.failures.set('readFile', fileError('EACCES'));
 
+				// A failed read is tried once more before it is passed on
 				await assert.rejects(async () => persistence.read(), {code: 'EACCES'});
+				assert.deepStrictEqual(memory.calls, ['readFile', 'readFile']);
+			});
+
+			it('`read()` does not retry an unparsable file: the file is read once', async () => {
+				const {persistence, memory, putFile} = createStore(mode);
+				putFile('🦄');
+
+				await assert.rejects(async () => persistence.read(), {name: 'SyntaxError'});
 				assert.deepStrictEqual(memory.calls, ['readFile']);
+
+				const custom = createStore(mode, {
+					deserialize() {
+						throw new SyntaxError('cannot deserialize');
+					},
+				});
+				custom.putFile('{}');
+
+				await assert.rejects(async () => custom.persistence.read(), {message: 'cannot deserialize'});
+				assert.deepStrictEqual(custom.memory.calls, ['readFile']);
 			});
 
 			it('`writeNow()` creates the directory, then writes the serialized latest data atomically with `configFileMode`', async () => {
@@ -314,37 +333,44 @@ describe('Persistence', () => {
 		change({count: 1});
 		persistence.scheduleWrite();
 		t.assert.strictEqual(fileText(), toJson({count: 1}));
-		t.assert.strictEqual(persistence.hasWaitingWrite, false);
+		t.assert.strictEqual(persistence.hasUnwrittenChanges, false);
 
 		// Inside `writeTimeout`: these wait
 		change({count: 2});
 		persistence.scheduleWrite();
 		change({count: 3});
 		persistence.scheduleWrite();
-		t.assert.strictEqual(persistence.hasWaitingWrite, true);
+		t.assert.strictEqual(countWrites(), 1);
 		t.assert.strictEqual(persistence.hasUnwrittenChanges, true);
 		t.assert.strictEqual(fileText(), toJson({count: 1}));
 
 		t.mock.timers.tick(100);
 		t.assert.strictEqual(fileText(), toJson({count: 3}));
 		t.assert.strictEqual(countWrites(), 2);
-		t.assert.strictEqual(persistence.hasWaitingWrite, false);
 		t.assert.strictEqual(persistence.hasUnwrittenChanges, false);
+
+		// The timer wrote the waiting change, so nothing waits anymore: the next change is written at once, and its timer writes nothing more
+		change({count: 9});
+		persistence.scheduleWrite();
+		t.assert.strictEqual(countWrites(), 3);
+		t.mock.timers.tick(100);
+		t.assert.strictEqual(countWrites(), 3);
 
 		// `writeNow()` does not wait: it writes the waiting change and stops the timer
 		change({count: 4});
 		persistence.scheduleWrite();
 		change({count: 5});
 		persistence.scheduleWrite();
-		t.assert.strictEqual(persistence.hasWaitingWrite, true);
+		t.assert.strictEqual(countWrites(), 4);
+		t.assert.strictEqual(persistence.hasUnwrittenChanges, true);
 
 		persistence.writeNow();
 		t.assert.strictEqual(fileText(), toJson({count: 5}));
-		t.assert.strictEqual(persistence.hasWaitingWrite, false);
-		t.assert.strictEqual(countWrites(), 4);
+		t.assert.strictEqual(persistence.hasUnwrittenChanges, false);
+		t.assert.strictEqual(countWrites(), 5);
 
 		t.mock.timers.tick(100);
-		t.assert.strictEqual(countWrites(), 4);
+		t.assert.strictEqual(countWrites(), 5);
 	});
 });
 
@@ -414,7 +440,7 @@ describe('Persistence - write sequence', () => {
 		persistence.scheduleWrite();
 		t.assert.strictEqual(countWrites(), 2);
 		t.assert.strictEqual(fileText(), toJson({count: 2}));
-		t.assert.strictEqual(persistence.hasWaitingWrite, false);
+		t.assert.strictEqual(persistence.hasUnwrittenChanges, false);
 
 		persistence.writeNow();
 		t.mock.timers.reset();
@@ -455,8 +481,9 @@ describe('Persistence - encryption', () => {
 		});
 		putFile('encrypted');
 
+		// A failed decryption is tried once more before it is passed on: the file is read and decrypted twice
 		await assert.rejects(async () => persistence.read(), {message: 'decryption unavailable'});
-		assert.deepStrictEqual(memory.calls, ['readFile']);
+		assert.deepStrictEqual(memory.calls, ['readFile', 'readFile']);
 	});
 
 	it('async mode - the written file is what `read()` decrypts', async () => {

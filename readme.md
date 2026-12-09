@@ -105,6 +105,8 @@ config.set('foo', '1');
 > [!NOTE]
 > The `default` value will be overwritten by the `defaults` option if set.
 
+Data that fails the schema when the store loads it is repaired instead of thrown: each failed property is reset to its default, or deleted when it has none, and an error inside an array item removes that item from the array. The repair runs up to [`schemaRepairPasses`](#schemarepairpasses) passes, as a pass can uncover new errors; when that is not enough, the whole store starts from the defaults. [`onSchemaViolation`](#onschemaviolation) tells you about each repair. Changing the store, as with `set()`, still throws on a schema violation.
+
 To have `get()` return the right types, annotate the schema with `Schema<T>`:
 
 ```ts
@@ -181,6 +183,9 @@ Under the hood, the JSON Schema validator [ajv](https://ajv.js.org/json-schema.h
 > [!NOTE]
 > By default, `allErrors` and `useDefaults` are both set to `true`, but can be overridden.
 
+> [!NOTE]
+> Ajv options that change the data while validating it fix loaded data without the repair: `onSchemaViolation` is not called, and the file keeps the old data until the next write. This holds for `removeAdditional`, `coerceTypes` and `useDefaults: 'empty'`, and for the nested schema defaults that the default `useDefaults: true` fills in.
+
 Example:
 
 ```js
@@ -246,8 +251,8 @@ const store = new Conf({
 In async [`mode`](#mode), a handler can be async:
 
 - [`.load()`](#load) awaits each handler before it runs the next one.
-- Inside a handler, the store works as usual, also after an `await`. Outside of the handlers, the store can be read as soon as its data is read, also while the handlers run, and shows their unfinished changes. Changing it there throws until `.load()` has resolved.
-- Nothing a handler changes is written or reported before the load finishes, not even when the handler calls `.writeToDisk()`. The changes of all handlers are written together after the last one and reported then with one `change` event. An `.onDidChange()` or `.onDidAnyChange()` callback added while the handlers ran gets the value it saw then as `oldValue`.
+- Inside a handler, the store works as usual, also after an `await`. Outside of the handlers, reading or changing the store throws until `.load()` has resolved, so no other code sees the unfinished changes of the handlers.
+- Nothing a handler changes is written or reported before the load finishes, not even when the handler calls `.writeToDisk()`. The changes of all handlers are written together after the last one and reported then with one `change` event. An `.onDidChange()` or `.onDidAnyChange()` callback added inside a handler gets the value it saw then as `oldValue`. Outside of the handlers, adding such a callback throws until `.load()` has resolved, like reading.
 - When a handler throws or rejects, its changes are dropped and `.load()` rejects. The handlers that finished before it are kept and written, so only the failed handler and the ones after it run again next time.
 - A handler cannot await `.flush()` of the store it migrates. Other stores that are already loaded work normally inside a handler.
 
@@ -358,7 +363,7 @@ const config = new Conf({projectName: packageJson.name});
 
 Type: `string`
 
-**Required if you specify the `migrations` option.**
+**Required if you specify the `migrations` option.** With `migrations` it must be a valid semver version, also for a new store.
 
 You can fetch the `version` field from package.json.
 
@@ -386,7 +391,7 @@ With `'sync'`, the constructor reads the file and every write is synchronous.
 
 With `'async'`, the constructor does no file I/O:
 
-- You must await [`.load()`](#load) before you use the store. Changing the store throws until it has resolved. Reading or watching it throws until the file is read, so it works already while the [migrations](#migrations) run.
+- You must await [`.load()`](#load) before you use the store. Reading, watching or changing the store throws until it has resolved, also while the [migrations](#migrations) run. Only the store's own migrations can use it during the load.
 - After that, reads and changes are still synchronous. A change is visible in memory at once and is written to the file in the background.
 - The store writes one thing at a time, and each write takes the latest data. An older write can never replace a newer one.
 - Await [`.flush()`](#flush) when the data has to be on disk, for example before the process exits.
@@ -460,7 +465,65 @@ You would usually not need this, but could be useful if you want to interact wit
 Type: `boolean`\
 Default: `false`
 
-The config is cleared if reading the config file causes a `SyntaxError` (malformed JSON), a schema validation error when using the `schema` option, or a decryption failure when using `encryption`. This is a good behavior for unimportant data, as the config file is not intended to be hand-edited, so it usually means the config is corrupt and there's nothing the user can do about it anyway. However, if you let the user edit the config file directly, mistakes might happen and it could be more useful to throw an error when the config is invalid instead of clearing.
+The config is cleared if reading the config file causes a `SyntaxError` (malformed JSON) or a decryption failure when using `encryption`. Data that fails the [`schema`](#schema) is repaired instead. This is a good behavior for unimportant data, as the config file is not intended to be hand-edited, so it usually means the config is corrupt and there's nothing the user can do about it anyway. However, if you let the user edit the config file directly, mistakes might happen and it could be more useful to throw an error when the config is invalid instead of clearing.
+
+#### onLoadFailure
+
+Type: `(error: unknown) => void`\
+Default: `undefined`
+
+Keeps the store usable when its load fails: a read or decryption that still fails after one retry, a file that cannot be deserialized, or a migration that throws. Data that fails the [`schema`](#schema) does not fail the load: it is repaired and reported to [`onSchemaViolation`](#onschemaviolation).
+
+With this option, such a store is reset as if it had no config file. The `defaults` apply, the `projectVersion` is recorded and [`initMigration`](#initmigration) runs, but no versioned migration runs again. The reset data is written when the load finishes and replaces the old file. Then the function is called with the error, and the load succeeds: in async [`mode`](#mode) `.load()` resolves, in sync mode the constructor returns. The store is loaded when the function runs. An error the function throws is logged with `console.error`.
+
+When `clearInvalidConfig` clears the store, the load has not failed, and the function is not called. When the reset itself fails, because `defaults`, the `schema` or `initMigration` do not fit a new store, the load fails with that error and nothing is written.
+
+In sync mode, the writes of the load are made once the store is loaded or reset, and a failed write is logged with `console.error` instead of thrown, during the load and after it. The change stays in memory, and the next write tries again.
+
+```js
+const config = new Conf({
+	projectName: 'foo',
+	defaults: {theme: 'light'},
+	onLoadFailure: error => {
+		reportError(error);
+	}
+});
+```
+
+#### onSchemaViolation
+
+Type: `(violation: {error: Error; resetKeys: string[] | undefined}) => void`\
+Default: `undefined`
+
+Called when data that the store loads fails the [`schema`](#schema) and has been repaired. The data is checked when the file is read (unless [`migrations`](#migrations) still have to run), after the migrations, and after the `defaults` are applied. A read of `.clearCache()` or of [`watch`](#watch) is checked too.
+
+The repair resets each failed property to its default, or deletes it when it has none. An error inside an array item removes that item from the array and keeps the other items; when arrays are nested, the item of the innermost array is removed. A pass can uncover new errors, such as a missing required property after a delete, so the repair runs again on its result, up to [`schemaRepairPasses`](#schemarepairpasses) passes. When the data is still invalid after the last pass, or an error does not belong to one property, such as an error at the root, the whole store starts from the defaults: the recorded migration version is kept, and no migration runs again. The repaired data is written like any change: in sync mode right away, in async mode when `.load()` finishes, with its one `change` event. Defaults that break the schema fail the load with the violation, even when the file overrides them. Only errors about a key the defaults leave out (`required`, `dependentRequired`) and root errors that name no key are ignored; any other error counts, also a nested one such as `minProperties` that the file would satisfy.
+
+The function gets an object with:
+
+- `error`: the `Config schema violation: …` error, which lists every failed property.
+- `resetKeys`: the keys that were reset or deleted and the array items that were removed, in dot notation such as `obj.x` or `list[1]`, pass by pass, each once per pass, in the order of the errors. An array item has the index it had before its pass. `undefined` when the whole store was reset.
+
+It is called once per load or read that repaired data, when the store is loaded: in sync mode before the constructor or `.clearCache()` returns, in async mode when `.load()` finishes. It is not called for valid data, nor when the load fails. An error the function throws is logged with `console.error`.
+
+```js
+const config = new Conf({
+	projectName: 'foo',
+	schema: {theme: {type: 'string', default: 'light'}},
+	onSchemaViolation: ({error, resetKeys}) => {
+		reportError(error, resetKeys);
+	}
+});
+```
+
+#### schemaRepairPasses
+
+Type: `number`\
+Default: `3`
+
+The most repair passes that data failing the [`schema`](#schema) gets before the whole store starts from the defaults. See [`onSchemaViolation`](#onschemaviolation). Must be a positive integer.
+
+With [`ajvOptions: {allErrors: false}`](#ajvoptions) each pass sees only the first error, so data with more failing properties than this number starts from the defaults.
 
 #### serialize
 
@@ -736,7 +799,9 @@ Returns a `Promise` that resolves when the store has been read from the config f
 
 Required in async [`mode`](#mode) before anything else. It reads and decrypts the file, applies the `defaults` and runs the [`migrations`](#migrations). All calls share one load. When the load wrote anything, migration bookkeeping included, it dispatches one `change` event once it resolves.
 
-The promise rejects when the file cannot be read or decrypted, when the data does not match the `schema`, or when a migration fails. The store then stays unusable, and later calls reject with the same error. A failed write of the loaded data does not reject it.
+A failed read or decryption of the file is tried once more right away. The promise rejects when the file cannot be read or decrypted on the second try either, when it cannot be deserialized, or when a migration fails, unless [`clearInvalidConfig`](#clearinvalidconfig) clears it or [`onLoadFailure`](#onloadfailure) resets the store. Defaults that break the [`schema`](#schema) reject it in any case. The store then stays unusable, and later calls reject with the same error. A failed write of the loaded data does not reject it.
+
+With `onLoadFailure`, a failed load resets the store to a new one and the promise resolves. Only a failed reset rejects it, and the file is then left as it was.
 
 In sync mode, the constructor has already loaded the store, so this resolves right away.
 
@@ -787,7 +852,7 @@ if (config.hasUnwrittenChanges) {
 
 Write the data without waiting for [`writeTimeout`](#writetimeout).
 
-In sync mode, the file is written before this returns, and a failure throws.
+In sync mode, the file is written before this returns, and a failure throws. With [`onLoadFailure`](#onloadfailure) the failure is logged instead.
 
 In async [`mode`](#mode), this only requests the write and returns at once. The write happens after the one in flight, if any. Use [`.flush()`](#flush) to wait for it. Nothing is requested when the disk is already up to date, or before `.load()` has finished.
 

@@ -427,19 +427,20 @@ describe('Migrations', () => {
 		});
 
 		it('initMigration - the schema is checked after it ran', () => {
-			assert.throws(() => {
-				new Conf({
-					cwd: createTempDirectory(),
-					projectVersion: '1.0.0',
-					schema: {a: {type: 'number', default: 1}},
-					initMigration(store) {
-						store.set('a', 'not-a-number');
-					},
-				});
-			}, {message: 'Config schema violation: `a` must be number'});
+			const conf = new Conf({
+				cwd: createTempDirectory(),
+				projectVersion: '1.0.0',
+				schema: {a: {type: 'number', default: 1}},
+				initMigration(store) {
+					store.set('a', 'not-a-number');
+				},
+			});
+
+			// The violation is repaired: `a` is reset to its default
+			assert.strictEqual(conf.get('a'), 1);
 		});
 
-		it('initMigration - `clearInvalidConfig` clears a schema-invalid file when there are no `migrations` to fix it', () => {
+		it('initMigration - a schema-invalid file is repaired when there are no `migrations` to fix it, also with `clearInvalidConfig`', () => {
 			const cwd = createTempDirectory();
 			createExistingConfig(cwd, {count: 'not-a-number'});
 			let calls = 0;
@@ -458,26 +459,25 @@ describe('Migrations', () => {
 			assert.strictEqual(calls, 0);
 		});
 
-		it('initMigration - a schema-invalid file still throws without `clearInvalidConfig` when there are no `migrations`', () => {
+		it('initMigration - a schema-invalid file is repaired without `clearInvalidConfig` when there are no `migrations`', () => {
 			const cwd = createTempDirectory();
 			createExistingConfig(cwd, {count: 'not-a-number'});
 			let calls = 0;
 
-			assert.throws(() => {
-				new Conf({
-					cwd,
-					projectVersion: '1.0.0',
-					schema: {count: {type: 'number', default: 1}},
-					initMigration() {
-						calls++;
-					},
-				});
-			}, {message: 'Config schema violation: `count` must be number'});
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				schema: {count: {type: 'number', default: 1}},
+				initMigration() {
+					calls++;
+				},
+			});
 
+			assert.strictEqual(conf.get('count'), 1);
 			assert.strictEqual(calls, 0);
-			// The file is left as it was
+			// The repaired data replaces the file. Without `migrations` an existing store records no version.
 			const configPath = path.join(cwd, 'config.json');
-			assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), {count: 'not-a-number'});
+			assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), {count: 1});
 		});
 
 		it('initMigration - what it wrote for a new store passes the schema on a later read', () => {
@@ -1717,7 +1717,7 @@ describe('Migrations', () => {
 			assert.strictEqual(reopened.get('second'), true);
 		});
 
-		it('async migrations - other callers can read an open migration but not change it, and nothing is written or reported before the load finishes', async () => {
+		it('async migrations - other callers can neither read nor change an open migration, and nothing is written or reported before the load finishes', async () => {
 			const original = {legacy: 'value'};
 			const {cwd, configPath} = createStoreFile(original);
 			const entered = Promise.withResolvers<void>();
@@ -1759,10 +1759,15 @@ describe('Migrations', () => {
 			const loading = conf.load();
 			await entered.promise;
 
-			// Another caller that holds the same instance reads the data, unfinished as it is, but cannot change it
+			// Another caller that holds the same instance can neither read the data, unfinished as it is, nor change it. The migration's own reads, after its `await` above, still work.
 			assert.strictEqual(conf.isLoaded, false);
-			assert.strictEqual(conf.get('draft'), true);
-			assert.strictEqual(conf.has('legacy'), false);
+			assert.throws(() => {
+				conf.get('draft');
+			}, {message: /not loaded/v});
+			assert.throws(() => {
+				conf.has('legacy');
+			}, {message: /not loaded/v});
+			assert.throws(() => conf.store, {message: /not loaded/v});
 			assert.throws(() => {
 				conf.set('other', true);
 			}, {message: /not loaded/v});
@@ -1770,11 +1775,13 @@ describe('Migrations', () => {
 				conf.clear();
 			}, {message: /not loaded/v});
 
-			// What the migration changes from here on is reported once, when the load has finished
-			const reported: unknown[] = [];
-			conf.onDidChange('migrated', (newValue, oldValue) => {
-				reported.push({newValue, oldValue, isLoaded: conf.isLoaded});
-			});
+			// Watching the data reads it, so it is refused too. What the migration changes is reported once, to the `change` listener above, when the load has finished.
+			assert.throws(() => {
+				conf.onDidChange('migrated', () => {});
+			}, {message: /not loaded/v});
+			assert.throws(() => {
+				conf.onDidAnyChange(() => {});
+			}, {message: /not loaded/v});
 
 			// A forced write and a flush from outside, as on shutdown
 			conf.writeToDisk();
@@ -1797,7 +1804,6 @@ describe('Migrations', () => {
 			assert.strictEqual(conf.has('legacy'), false);
 			assert.strictEqual(conf.has('other'), false);
 			assert.strictEqual(changeEvents, 1);
-			assert.deepStrictEqual(reported, [{newValue: true, oldValue: undefined, isLoaded: true}]);
 
 			await flushing;
 			assert.strictEqual(conf.hasUnwrittenChanges, false);
@@ -2259,8 +2265,10 @@ describe('Migrations', () => {
 					},
 				},
 			});
-			await assert.rejects(invalid.load(), {message: /Config schema violation/v});
-			assert.throws(() => invalid.get('port'), {message: /not loaded/v});
+			// The violation is repaired: `port` has no default, so it is deleted
+			await invalid.load();
+			assert.strictEqual(invalid.has('port'), false);
+			assert.strictEqual(invalid.get('migrated'), true);
 		});
 
 		it('async initMigration - `load()` awaits it', async () => {
@@ -2456,11 +2464,12 @@ describe('Migrations', () => {
 				},
 			});
 
-			await assert.rejects(conf.load(), {message: 'Config schema violation: `a` must be number'});
-			assert.throws(() => conf.get('a'), {message: /not loaded/v});
+			// The violation is repaired: `a` is reset to its default
+			await conf.load();
+			assert.strictEqual(conf.get('a'), 1);
 		});
 
-		it('async initMigration - `clearInvalidConfig` clears a schema-invalid file when there are no `migrations` to fix it', async () => {
+		it('async initMigration - a schema-invalid file is repaired when there are no `migrations` to fix it, also with `clearInvalidConfig`', async () => {
 			const {cwd} = createStoreFile({count: 'not-a-number'});
 			let calls = 0;
 
@@ -2480,7 +2489,7 @@ describe('Migrations', () => {
 			assert.strictEqual(calls, 0);
 		});
 
-		it('async initMigration - a schema-invalid file still rejects `load()` without `clearInvalidConfig` when there are no `migrations`', async () => {
+		it('async initMigration - a schema-invalid file is repaired without `clearInvalidConfig` when there are no `migrations`', async () => {
 			const {cwd, configPath} = createStoreFile({count: 'not-a-number'});
 			let calls = 0;
 
@@ -2494,9 +2503,11 @@ describe('Migrations', () => {
 				},
 			});
 
-			await assert.rejects(conf.load(), {message: 'Config schema violation: `count` must be number'});
+			await conf.load();
+			assert.strictEqual(conf.get('count'), 1);
 			assert.strictEqual(calls, 0);
-			assert.deepStrictEqual(readStoreFile(configPath), {count: 'not-a-number'});
+			await conf.flush();
+			assert.deepStrictEqual(readStoreFile(configPath), {count: 1});
 		});
 
 		it('async initMigration - does not run for a config file that already exists', async () => {
@@ -2651,3 +2662,33 @@ describe('Migrations', () => {
 	});
 });
 
+// A `projectVersion` that is not valid semver cannot be compared with a recorded version. The reset of `onLoadFailure` meets the same error, so the store is kept.
+describe('Migrations with a `projectVersion` that is not valid semver', () => {
+	const modes = ['sync', 'async'] as const;
+
+	for (const mode of modes) {
+		it(`${mode} mode - the load fails with \`onLoadFailure\`, the callback is not called, and the file stays as it was`, async () => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const original = JSON.stringify({user: 'data', __internal__: {migrations: {version: '1.0.0'}}});
+			fs.writeFileSync(configPath, original);
+			const failures: unknown[] = [];
+
+			// Sync mode throws in the constructor, async mode rejects in `load()`
+			await assert.rejects(async () => new Conf({
+				cwd,
+				mode,
+				projectVersion: 'dev',
+				migrations: {
+					'1.1.0'() {},
+				},
+				onLoadFailure(error) {
+					failures.push(error);
+				},
+			}).load(), {message: /`projectVersion` option must be a valid semver version/v});
+
+			assert.deepStrictEqual(failures, []);
+			assert.strictEqual(fs.readFileSync(configPath, 'utf8'), original);
+		});
+	}
+});

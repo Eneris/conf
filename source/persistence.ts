@@ -24,8 +24,19 @@ export type StoredData<T> = undefined | {data: T};
 
 type PersistenceOptions<T extends Record<string, any>> = Readonly<Pick<
 	Partial<Options<T>>,
-	'cwd' | 'configName' | 'fileExtension' | 'configFileMode' | 'serialize' | 'deserialize' | 'encryption' | 'writeTimeout' | 'mode'
+	'cwd' | 'configName' | 'fileExtension' | 'configFileMode' | 'serialize' | 'deserialize' | 'encryption' | 'writeTimeout' | 'mode' | 'onLoadFailure'
 >>;
+
+// A failed read or decryption is tried this many times in all
+const readAttempts = 2;
+
+// The errors of decryptions that failed on every try. A set of the error objects, so that the error passes on unchanged.
+const decryptionFailures = new WeakSet<object>();
+
+/**
+Whether a `read()` failed because the file could not be decrypted.
+*/
+export const isDecryptionFailure = (error: unknown): boolean => typeof error === 'object' && error !== null && decryptionFailures.has(error);
 
 // `fs` is reached through its default export at call time, so that a test can replace its methods
 const syncFileSystem: FileSystem = {
@@ -106,11 +117,6 @@ export class Persistence<T extends Record<string, any>> {
 		return this.#revision !== this.#writtenRevision;
 	}
 
-	// Whether a change waits for `writeTimeout`
-	get hasWaitingWrite(): boolean {
-		return this.#writePending;
-	}
-
 	/**
 	Reads and decodes the config file. The directory of a missing file is created.
 
@@ -138,7 +144,7 @@ export class Persistence<T extends Record<string, any>> {
 	/**
 	Writes the latest data without waiting for `writeTimeout`.
 
-	In sync mode the file is written before this returns, and a failure is thrown. In async mode this only requests the write, behind any write in flight.
+	In sync mode the file is written before this returns, and a failure is thrown, or logged with `onLoadFailure`. In async mode this only requests the write, behind any write in flight.
 	*/
 	writeNow(): void {
 		this.#cancelWriteTimeout();
@@ -148,8 +154,17 @@ export class Persistence<T extends Record<string, any>> {
 			return;
 		}
 
-		runSync(this.#writeSteps());
-		this.#writtenRevision = this.#revision;
+		try {
+			runSync(this.#writeSteps());
+			this.#writtenRevision = this.#revision;
+		} catch (error: unknown) {
+			// A store with `onLoadFailure` is meant to keep running, so its failed write is logged as in async mode and the change stays unwritten
+			if (this.#options.onLoadFailure === undefined) {
+				throw error;
+			}
+
+			this.#logWriteFailure(error);
+		}
 	}
 
 	/**
@@ -182,23 +197,39 @@ export class Persistence<T extends Record<string, any>> {
 		}
 	}
 
-	// Reads, decrypts and deserializes the config file
+	// Reads, decrypts and deserializes the config file.
+	// A failed read or decryption can be passing, such as a busy file or a locked keychain, so it is tried once more, and the error of the second try is thrown as is. A missing file and a failed deserialization are not tried again.
 	* #readSteps(): Steps<StoredData<T>> {
 		const {encryption, deserialize} = this.#options;
+		let text: string;
 
-		try {
-			const file = (yield this.#fileSystem.readFile(this.path)) as Buffer;
-			const text = encryption ? (yield encryption.decrypt(file)) as string : file.toString();
+		for (let attempt = 1; ; attempt++) {
+			let isDecrypting = false;
 
-			return {data: deserialize ? deserialize(text) : JSON.parse(text) as T};
-		} catch (error: unknown) {
-			if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-				yield this.#fileSystem.mkdir(path.dirname(this.path));
-				return undefined;
+			try {
+				const file = (yield this.#fileSystem.readFile(this.path)) as Buffer;
+				isDecrypting = encryption !== undefined;
+				text = encryption ? (yield encryption.decrypt(file)) as string : file.toString();
+				break;
+			} catch (error: unknown) {
+				if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+					yield this.#fileSystem.mkdir(path.dirname(this.path));
+					return undefined;
+				}
+
+				if (attempt < readAttempts) {
+					continue;
+				}
+
+				if (isDecrypting && typeof error === 'object' && error !== null) {
+					decryptionFailures.add(error);
+				}
+
+				throw error;
 			}
-
-			throw error;
 		}
+
+		return {data: deserialize ? deserialize(text) : JSON.parse(text) as T};
 	}
 
 	// Serializes, encrypts and writes the latest data

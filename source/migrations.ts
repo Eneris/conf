@@ -31,6 +31,11 @@ export function planMigrations(input: {
 		hasInitMigration,
 	} = input;
 
+	// Checked for a new store too, so that a version the migrations cannot compare against fails at once and not only once a store exists
+	if (migrationVersions !== undefined && semver.valid(projectVersion) === null) {
+		throw new Error('The `projectVersion` option must be a valid semver version when `migrations` are set.');
+	}
+
 	// A store that does not exist yet has nothing to migrate, so it starts at the current project version
 	if (isNewStore) {
 		return {steps: [], versionToRecord: projectVersion, runsInitMigration: hasInitMigration};

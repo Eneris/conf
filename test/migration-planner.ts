@@ -185,6 +185,9 @@ const cases: Array<{name: string; input: PlanInput; expected: MigrationPlan}> = 
 	},
 ];
 
+// The spec gives the wording as an example, so only the part that names the option and the rule is pinned
+const invalidProjectVersionMessage = /`projectVersion` option must be a valid semver version/v;
+
 describe('planMigrations', () => {
 	for (const {name, input, expected} of cases) {
 		it(name, () => {
@@ -195,7 +198,30 @@ describe('planMigrations', () => {
 	it('invalid project version throws', () => {
 		assert.throws(() => planMigrations({
 			...existingStore, storedVersion: '1.0.0', projectVersion: '1.0', migrationVersions: ['2.0.0'],
-		}), {name: 'TypeError', message: 'Invalid Version: 1.0'});
+		}), {message: invalidProjectVersionMessage});
+	});
+
+	// A new store used to skip the check, so it started at a version that no later start could compare with
+	it('a project version that is not valid semver throws for a new store when migrations are set', () => {
+		assert.throws(() => planMigrations({
+			isNewStore: true, hasInitMigration: false, storedVersion: undefined, projectVersion: 'dev', migrationVersions: ['1.0.0'],
+		}), {message: invalidProjectVersionMessage});
+	});
+
+	it('a project version that is not valid semver throws for an existing store when migrations are set', () => {
+		assert.throws(() => planMigrations({
+			...existingStore, storedVersion: '1.0.0', projectVersion: 'dev', migrationVersions: ['1.1.0'],
+		}), {message: invalidProjectVersionMessage});
+	});
+
+	// `initMigration` alone does not compare versions
+	it('a project version that is not valid semver does not throw without migrations', () => {
+		assert.deepStrictEqual(planMigrations({
+			isNewStore: true, hasInitMigration: true, storedVersion: undefined, projectVersion: 'dev', migrationVersions: undefined,
+		}), {steps: [], versionToRecord: 'dev', runsInitMigration: true});
+		assert.deepStrictEqual(planMigrations({
+			...existingStore, storedVersion: '1.0.0', projectVersion: 'dev', migrationVersions: undefined,
+		}), {steps: [], versionToRecord: undefined, runsInitMigration: false});
 	});
 });
 

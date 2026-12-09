@@ -2,6 +2,41 @@
 
 Changes in `@eneris/conf`, a fork of [sindresorhus/conf](https://github.com/sindresorhus/conf). Version numbers follow the upstream version the fork is based on.
 
+## 16.1.0 - 2026-12-11
+
+### Breaking
+
+- Data that fails the `schema` when the store loads it is repaired instead of thrown: each failed property is reset to its default or deleted, an error inside an array item removes that item from the array, the repair runs again on its result up to 3 passes by default, and when that is not enough the whole store starts from the defaults. The repaired data replaces the file. Defaults that break the schema fail the load, even when the file overrides them; only errors about a key the defaults leave out (`required`, `dependentRequired`) and root errors that name no key are ignored. Changing the store, as with `.set()`, still throws on a schema violation.
+- `clearInvalidConfig` no longer clears data that fails the `schema`, and `onLoadFailure` is no longer called for it. Both handle only a file that cannot be read, deserialized or decrypted, and `onLoadFailure` also a failed migration.
+- In sync mode, `.clearCache()` repairs data that fails the `schema` instead of throwing.
+- With `migrations`, the `projectVersion` option must be a valid semver version, also for a new store, or the load fails with an error that says so. Before, a new store accepted any version, and an existing one failed with `Invalid Version`.
+
+### Added
+
+- `onSchemaViolation` option: called with `{error, resetKeys}` when data that the store loads fails the `schema` and has been repaired. `resetKeys` lists the reset keys in dot notation, or is `undefined` when the whole store was reset. An error the function throws is logged.
+- `schemaRepairPasses` option: the most repair passes that data failing the `schema` gets before the whole store starts from the defaults. Defaults to 3.
+- `onLoadFailure` option: a store whose load fails (a read or decryption that still fails after the retry, a file that cannot be deserialized, or a failed migration) is reset as a new store instead. The defaults apply, the `projectVersion` is recorded and `initMigration` runs, but no versioned migration runs again. Then the function is called with the error, once the store is loaded, and the load succeeds. An error the function throws is logged. A reset that fails itself passes its error on and leaves the file untouched. In sync mode with this option, a failed write is logged instead of thrown, during the load and after it.
+
+### Changed
+
+- A failed read or decryption of the config file is tried once more right away before `.load()` rejects (in sync mode, before the constructor throws). A missing file, a failed deserialization and a failed migration are not tried again. The error passes on unchanged.
+- `clearInvalidConfig` now also clears the config when the file cannot be decrypted, as the readme already documented.
+- In sync mode, `.clearCache()` does not re-read the file while the store has changes that are not on disk yet, so it keeps a change whose write failed as well. Before, it kept only a change that waited for `writeTimeout`.
+- In async mode, reading or watching the store from outside its own `.load()` throws until `.load()` has resolved, also while the migrations run. 16.0.1 and 16.0.2 allowed reading and watching once the file was read.
+
+### Documented
+
+What a failed `.load()` leaves behind in async mode without `onLoadFailure`:
+
+- `.load()` and `.whenLoaded` reject with the same error, and `.isLoaded` stays `false`.
+- `.get()`, `.set()`, `.has()` and `.store` throw that the store is not loaded.
+- `.flush()` resolves and writes nothing. The migrations that completed before a failed one are written by `.load()` before it rejects.
+- The store stays unusable, unless `onLoadFailure` is set, which resets the store and lets the load resolve.
+
+### Internal
+
+- CI uses `actions/checkout@v7` and `actions/setup-node@v7`.
+
 ## 16.0.2 - 2026-12-07
 
 ### Changed

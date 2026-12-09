@@ -51,6 +51,8 @@ export type Options<T extends Record<string, unknown>> = {
 
 	__Note:__ The `default` value will be overwritten by the `defaults` option if set.
 
+	Data that fails the schema when the store loads it is repaired instead of thrown: each failed property is reset to its default, or deleted when it has none, and an error inside an array item removes that item from the array. The repair runs up to `schemaRepairPasses` passes, as a pass can uncover new errors; when that is not enough, the whole store starts from the defaults. `onSchemaViolation` tells you about each repair. Changing the store, as with `set()`, still throws on a schema violation.
+
 	To have `get()` return the right types, annotate the schema with `Schema<T>`:
 
 	@example
@@ -123,6 +125,8 @@ export type Options<T extends Record<string, unknown>> = {
 
 	__Note:__ By default, `allErrors` and `useDefaults` are both set to `true`, but can be overridden.
 
+	__Note:__ Ajv options that change the data while validating it fix loaded data without the repair: `onSchemaViolation` is not called, and the file keeps the old data until the next write. This holds for `removeAdditional`, `coerceTypes` and `useDefaults: 'empty'`, and for the nested schema defaults that the default `useDefaults: true` fills in.
+
 	@example
 	```
 	import Conf from 'conf';
@@ -166,7 +170,7 @@ export type Options<T extends Record<string, unknown>> = {
 	projectName?: string;
 
 	/**
-	__Required if you specify the `migrations` option.__
+	__Required if you specify the `migrations` option.__ With `migrations` it must be a valid semver version, also for a new store.
 
 	You can fetch the `version` field from package.json.
 	*/
@@ -334,11 +338,50 @@ export type Options<T extends Record<string, unknown>> = {
 	fileExtension?: string;
 
 	/**
-	The config is cleared if reading the config file causes a `SyntaxError` (malformed JSON), a schema validation error when using the `schema` option, or a decryption failure when using `encryption`. This is a good behavior for unimportant data, as the config file is not intended to be hand-edited, so it usually means the config is corrupt and there's nothing the user can do about it anyway. However, if you let the user edit the config file directly, mistakes might happen and it could be more useful to throw an error when the config is invalid instead of clearing.
+	The config is cleared if reading the config file causes a `SyntaxError` (malformed JSON) or a decryption failure when using `encryption`. Data that fails the `schema` is repaired instead. This is a good behavior for unimportant data, as the config file is not intended to be hand-edited, so it usually means the config is corrupt and there's nothing the user can do about it anyway. However, if you let the user edit the config file directly, mistakes might happen and it could be more useful to throw an error when the config is invalid instead of clearing.
 
 	@default false
 	*/
 	clearInvalidConfig?: boolean;
+
+	/**
+	Keeps the store usable when its load fails. A failed load is a read or decryption that still fails after one retry, a file that cannot be deserialized, or a migration that throws. Data that fails the `schema` does not fail the load: it is repaired and reported to `onSchemaViolation`.
+
+	With this option, such a store is reset as if it had no config file: the defaults apply, the `projectVersion` is recorded and `initMigration` runs, but no versioned migration runs again. The reset data is written when the load finishes and replaces the old file. Then the function is called with the error, and the load succeeds: in async `mode` `.load()` resolves, in sync `mode` the constructor returns. The store is loaded when the function runs. An error the function throws is logged with `console.error`.
+
+	When `clearInvalidConfig` clears the store, the load has not failed, and the function is not called.
+
+	When the reset itself fails, because `defaults`, the schema or `initMigration` do not fit a new store, the load fails with that error and nothing is written.
+
+	In sync `mode`, the writes of the load are made once the store is loaded or reset, and a failed write is logged with `console.error` instead of thrown, during the load and after it. The change stays in memory, and the next write tries again.
+
+	@default undefined
+	*/
+	onLoadFailure?: (error: unknown) => void;
+
+	/**
+	Called when data that the store loads fails the `schema` and has been repaired. The data is checked when the file is read (unless `migrations` still have to run), after the migrations, and after the `defaults` are applied. A read of `.clearCache()` or of `watch` is checked too.
+
+	The repair resets each failed property to its default, or deletes it when it has none. An error inside an array item removes that item from the array and keeps the other items; when arrays are nested, the item of the innermost array is removed. A pass can uncover new errors, such as a missing required property after a delete, so the repair runs again on its result, up to `schemaRepairPasses` passes (3 by default). When the data is still invalid after the last pass, or an error does not belong to one property, such as an error at the root, the whole store starts from the defaults: the recorded migration version is kept, and no migration runs again. The repaired data is written like any change: in sync `mode` right away, in async `mode` when `.load()` finishes, with its one `change` event. Defaults that break the schema fail the load with the violation, even when the file overrides them. Only errors about a key the defaults leave out (`required`, `dependentRequired`) and root errors that name no key are ignored; any other error counts, also a nested one such as `minProperties` that the file would satisfy.
+
+	The function gets an object with:
+	- `error`: the `Config schema violation: …` error, which lists every failed property.
+	- `resetKeys`: the keys that were reset or deleted and the array items that were removed, in dot notation such as `obj.x` or `list[1]`, pass by pass, each once per pass, in the order of the errors. An array item has the index it had before its pass. `undefined` when the whole store was reset.
+
+	It is called once per load or read that repaired data, when the store is loaded: in sync `mode` before the constructor or `.clearCache()` returns, in async `mode` when `.load()` finishes. It is not called for valid data, nor when the load fails. An error the function throws is logged with `console.error`.
+
+	@default undefined
+	*/
+	onSchemaViolation?: (violation: {error: Error; resetKeys: string[] | undefined}) => void;
+
+	/**
+	The most repair passes that data failing the `schema` gets before the whole store starts from the defaults. See `onSchemaViolation`. Must be a positive integer.
+
+	With `ajvOptions: {allErrors: false}` each pass sees only the first error, so data with more failing properties than this number starts from the defaults.
+
+	@default 3
+	*/
+	schemaRepairPasses?: number;
 
 	/**
 	Function to serialize the config object to a UTF-8 string when writing the config file.

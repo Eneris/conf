@@ -910,31 +910,35 @@ describe('Conf', () => {
 		assert.deepStrictEqual(conf.store, createNullProtoObject({foo: 'bar'}));
 	});
 
-	it('`clearInvalidConfig` option - schema validation error', () => {
+	it('schema - a schema violation in the config file is repaired, with or without `clearInvalidConfig`', () => {
 		const temporaryDirectoryPath = createTempDirectory();
 		const configPath = path.join(temporaryDirectoryPath, 'config.json');
+		const invalidData = JSON.stringify({myKey: 'invalid-type'}, null, '\t');
 
 		// Create config file with invalid schema data
-		fs.writeFileSync(configPath, JSON.stringify({myKey: 'invalid-type'}, null, '\t'));
+		fs.writeFileSync(configPath, invalidData);
 		fs.statSync(configPath);
 
-		// Without clearInvalidConfig, should throw
-		assert.throws(() => {
-			new Conf({
-				cwd: temporaryDirectoryPath,
-				clearInvalidConfig: false,
-				schema: {myKey: {type: 'boolean'}},
-			});
-		}, {message: /Config schema violation/v});
-
-		// With clearInvalidConfig, should clear the invalid data and create empty config
+		// `myKey` has no default, so it is deleted, and the repaired data is written back
 		const conf = new Conf({
+			cwd: temporaryDirectoryPath,
+			clearInvalidConfig: false,
+			schema: {myKey: {type: 'boolean'}},
+		});
+
+		assert.deepStrictEqual(conf.store, createNullProtoObject({}));
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), {});
+
+		// `clearInvalidConfig` handles only a file that cannot be parsed or decrypted
+		fs.writeFileSync(configPath, invalidData);
+		const cleared = new Conf({
 			cwd: temporaryDirectoryPath,
 			clearInvalidConfig: true,
 			schema: {myKey: {type: 'boolean'}},
 		});
 
-		assert.deepStrictEqual(conf.store, createNullProtoObject({}));
+		assert.deepStrictEqual(cleared.store, createNullProtoObject({}));
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')), {});
 	});
 
 	it('`clearInvalidConfig` option - rethrows a value that is not an `Error`', () => {
@@ -1244,9 +1248,11 @@ describe('Conf', () => {
 		const schemaPath = path.join(cwd, 'config.json');
 		fs.writeFileSync(schemaPath, JSON.stringify({foo: 1}));
 		fs.statSync(schemaPath);
-		assert.throws(() => {
-			conf.clearCache();
-		}, {message: 'Config schema violation: `foo` must be string'});
+
+		// The read repairs the file: `foo` has no default, so it is deleted
+		conf.clearCache();
+		assert.strictEqual(conf.get('foo'), undefined);
+		assert.deepStrictEqual(JSON.parse(fs.readFileSync(schemaPath, 'utf8')), {});
 	});
 
 	it('schema - default', () => {

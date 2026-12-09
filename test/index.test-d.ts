@@ -72,6 +72,21 @@ new Conf<UnicornFoo>({
 new Conf<UnicornFoo>({
 	projectName: typeTestProjectName,
 	cwd: temporaryDirectory(),
+	onLoadFailure(error) {
+		expectTypeOf(error).toEqualTypeOf<unknown>();
+	},
+});
+new Conf<UnicornFoo>({
+	projectName: typeTestProjectName,
+	cwd: temporaryDirectory(),
+	onSchemaViolation(violation) {
+		expectTypeOf(violation.error).toEqualTypeOf<Error>();
+		expectTypeOf(violation.resetKeys).toEqualTypeOf<string[] | undefined>();
+	},
+});
+new Conf<UnicornFoo>({
+	projectName: typeTestProjectName,
+	cwd: temporaryDirectory(),
 	serialize: () => 'foo',
 });
 new Conf<UnicornFoo>({
