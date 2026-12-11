@@ -2,7 +2,7 @@
 
 Changes in `@eneris/conf`, a fork of [sindresorhus/conf](https://github.com/sindresorhus/conf). Version numbers follow the upstream version the fork is based on.
 
-## 16.1.0 - 2026-12-11
+## 16.1.1 - 2026-12-11
 
 ### Breaking
 
@@ -14,7 +14,7 @@ Changes in `@eneris/conf`, a fork of [sindresorhus/conf](https://github.com/sind
 ### Added
 
 - `onSchemaViolation` option: called with `{error, resetKeys}` when data that the store loads fails the `schema` and has been repaired. `resetKeys` lists the reset keys in dot notation, or is `undefined` when the whole store was reset. An error the function throws is logged.
-- `schemaRepairPasses` option: the most repair passes that data failing the `schema` gets before the whole store starts from the defaults. Defaults to 3.
+- `schemaRepairPasses` option: the most repair passes that data failing the `schema` gets before the whole store starts from the defaults. Defaults to 3. With `ajvOptions: {allErrors: false}` each pass sees only the first error, so data with more failing properties than this number starts from the defaults.
 - `onLoadFailure` option: a store whose load fails (a read or decryption that still fails after the retry, a file that cannot be deserialized, or a failed migration) is reset as a new store instead. The defaults apply, the `projectVersion` is recorded and `initMigration` runs, but no versioned migration runs again. Then the function is called with the error, once the store is loaded, and the load succeeds. An error the function throws is logged. A reset that fails itself passes its error on and leaves the file untouched. In sync mode with this option, a failed write is logged instead of thrown, during the load and after it.
 
 ### Changed
@@ -25,6 +25,9 @@ Changes in `@eneris/conf`, a fork of [sindresorhus/conf](https://github.com/sind
 - In async mode, reading or watching the store from outside its own `.load()` throws until `.load()` has resolved, also while the migrations run. 16.0.1 and 16.0.2 allowed reading and watching once the file was read.
 
 ### Documented
+
+- `.load()` also rejects when the file cannot be deserialized, and when the defaults break the schema.
+- `.merge()`: a missing or `null` item counts as an empty object.
 
 What a failed `.load()` leaves behind in async mode without `onLoadFailure`:
 
