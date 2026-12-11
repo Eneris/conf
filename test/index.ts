@@ -1,6 +1,7 @@
-/* eslint-disable no-new, @typescript-eslint/no-empty-function -- Tests construct stores only for their side effects and pass no-op callbacks */
+/* eslint-disable no-new, @typescript-eslint/no-empty-function, @typescript-eslint/naming-convention -- Tests construct stores only for their side effects, pass no-op callbacks, and use the `__internal__` key */
 import fs from 'node:fs';
 import path from 'node:path';
+import process from 'node:process';
 import {
 	describe,
 	it,
@@ -22,6 +23,7 @@ import {
 	createNullProtoObject,
 	createExistingConfig,
 	getMigrationVersion,
+	until,
 } from '../test-support/utilities.js';
 
 const fixture = '🦄';
@@ -1266,6 +1268,16 @@ describe('Conf', () => {
 		assert.strictEqual(foo, 'bar');
 	});
 
+	it('schema - default undefined gives no default', () => {
+		const conf = new Conf({
+			cwd: createTempDirectory(),
+			schema: {foo: {type: 'string', default: undefined}},
+		});
+
+		assert.strictEqual(conf.has('foo'), false);
+		assert.strictEqual('foo' in conf.store, false);
+	});
+
 	it('schema - Conf defaults overwrites schema default', () => {
 		const schema: Schema<{foo: string}> = {foo: {type: 'string', default: 'bar'}};
 		const conf = new Conf({
@@ -1449,5 +1461,172 @@ describe('Conf', () => {
 		t.assert.strictEqual(conf.hasUnwrittenChanges, false);
 		t.assert.strictEqual(logged.mock.callCount(), 1);
 		t.assert.deepStrictEqual(JSON.parse(fs.readFileSync(conf.path, 'utf8')), {secret: 'second-value'});
+	});
+
+	it('`mutate()` - a mutation that is no function throws a TypeError', () => {
+		assert.throws(() => {
+			// @ts-expect-error
+			config.mutate('foo', 'not-a-function');
+		}, {name: 'TypeError', message: 'Expected type of mutation to be of type `function`, is string'});
+	});
+
+	it('`merge()` - a value that is no object throws a TypeError, and the stored value stays', () => {
+		config.set('obj', {a: 1});
+
+		const message = 'Cannot merge non-object value into key `obj`';
+		assert.throws(() => {
+			config.merge('obj', null);
+		}, {name: 'TypeError', message});
+		assert.throws(() => {
+			config.merge('obj', 'text');
+		}, {name: 'TypeError', message});
+		assert.throws(() => {
+			config.merge('obj', ['array']);
+		}, {name: 'TypeError', message});
+
+		assert.deepStrictEqual(config.get('obj'), {a: 1});
+	});
+
+	it('`onDidChange()` - a key that is no string, or a callback that is no function, throws a TypeError', () => {
+		assert.throws(() => {
+			// @ts-expect-error
+			config.onDidChange(1, () => {});
+		}, {name: 'TypeError', message: 'Expected `key` to be of type `string`, got number'});
+
+		assert.throws(() => {
+			// @ts-expect-error
+			config.onDidChange('foo', 'not-a-function');
+		}, {name: 'TypeError', message: 'Expected `callback` to be of type `function`, got string'});
+	});
+
+	it('`onDidAnyChange()` - a callback that is no function throws a TypeError', () => {
+		assert.throws(() => {
+			// @ts-expect-error
+			config.onDidAnyChange(undefined);
+		}, {name: 'TypeError', message: 'Expected `callback` to be of type `function`, got undefined'});
+	});
+
+	it('`delete()` - the reserved key and its sub-keys throw, and the internal data stays', () => {
+		config.set('foo', fixture);
+
+		assert.throws(() => {
+			config.delete('__internal__');
+		}, {message: 'The key `__internal__` is reserved and cannot be deleted'});
+		assert.throws(() => {
+			config.delete('__internal__.migrations');
+		}, {message: 'The key `__internal__.migrations` is reserved and cannot be deleted'});
+
+		assert.strictEqual(config.get('foo'), fixture);
+	});
+
+	it('`set()` - the reserved key throws a TypeError as a key, and nested in an object value, and nothing is stored', () => {
+		const message = 'Please don\'t use the __internal__ key, as it\'s used to manage this module internal operations.';
+
+		assert.throws(() => {
+			config.set('__internal__.x', 1);
+		}, {name: 'TypeError', message});
+
+		assert.throws(() => {
+			config.set({ok: 1, nested: {__internal__: 1}});
+		}, {name: 'TypeError', message});
+
+		assert.strictEqual(config.get('ok'), undefined);
+		assert.strictEqual(config.size, 0);
+	});
+
+	it('`lastUpdate` - is set at creation and moves forward with a change', (t: TestContext) => {
+		t.mock.timers.enable({apis: ['Date'], now: 1000});
+		const conf = trackConf(new Conf({cwd: createTempDirectory()}));
+		t.assert.strictEqual(conf.lastUpdate, 1000);
+
+		t.mock.timers.tick(500);
+		conf.set('foo', fixture);
+
+		t.assert.strictEqual(conf.lastUpdate, 1500);
+	});
+
+	it('`currentAtomicChangeLock` - holds the lock while it is held, and nothing after it is resolved', async (t: TestContext) => {
+		t.assert.strictEqual(config.currentAtomicChangeLock, undefined);
+
+		const lock = await config.setAtomicChangeLock();
+		t.assert.strictEqual(config.currentAtomicChangeLock, lock);
+
+		lock.resolve();
+		await lock.promise;
+		await until(() => config.currentAtomicChangeLock === undefined);
+	});
+
+	it('`setAtomicChangeLock(false)` - returns the held lock without waiting for it', async (t: TestContext) => {
+		const lock = await config.setAtomicChangeLock();
+
+		t.assert.strictEqual(await config.setAtomicChangeLock(false), lock);
+
+		lock.resolve();
+	});
+
+	it('`onDidChange()` and `onDidAnyChange()` - are not called by a change event while the value is deep-equal', () => {
+		config.set('obj', {a: [1, 2]});
+		let keyCalls = 0;
+		let anyCalls = 0;
+		const unsubscribeKey = config.onDidChange('obj', () => {
+			keyCalls++;
+		});
+
+		const unsubscribeAny = config.onDidAnyChange(() => {
+			anyCalls++;
+		});
+
+		config.triggerChangeEvent();
+		// Another instance of the same value, equal by content
+		config.clearCache();
+		config.triggerChangeEvent();
+
+		assert.strictEqual(keyCalls, 0);
+		assert.strictEqual(anyCalls, 0);
+
+		config.set('obj', {a: [1, 3]});
+		assert.strictEqual(keyCalls, 1);
+		assert.strictEqual(anyCalls, 1);
+
+		unsubscribeKey();
+		unsubscribeAny();
+	});
+
+	it('`watch` option - on Linux a change of the file is watched with `fs.watchFile`, and `_closeWatcher()` unwatches it', (t: TestContext) => {
+		t.mock.timers.enable({apis: ['setTimeout']});
+		const watchFile = t.mock.method(fs, 'watchFile', () => undefined as unknown as fs.StatWatcher);
+		const unwatchFile = t.mock.method(fs, 'unwatchFile', () => {});
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+		let conf: Conf;
+		// Only the constructor reads the platform: it is put back before anything else runs
+		Object.defineProperty(process, 'platform', {...originalPlatform, value: 'linux'});
+		try {
+			conf = new Conf({cwd: createTempDirectory(), watch: true});
+		} finally {
+			Object.defineProperty(process, 'platform', originalPlatform);
+		}
+
+		t.assert.strictEqual(watchFile.mock.callCount(), 1);
+		t.assert.strictEqual(watchFile.mock.calls[0]!.arguments[0], conf.path);
+
+		conf.set('foo', 1);
+		conf.writeToDisk();
+		const changes: unknown[] = [];
+		conf.onDidChange('foo', newValue => {
+			changes.push(newValue);
+		});
+
+		fs.writeFileSync(conf.path, JSON.stringify({foo: 2}));
+		const listener = watchFile.mock.calls[0]!.arguments.at(-1) as () => void;
+		listener();
+		t.assert.deepStrictEqual(changes, []);
+
+		// The change is debounced for a second
+		t.mock.timers.tick(1000);
+		t.assert.deepStrictEqual(changes, [2]);
+
+		conf._closeWatcher();
+		t.assert.strictEqual(unwatchFile.mock.callCount(), 1);
+		t.assert.strictEqual(unwatchFile.mock.calls[0]!.arguments[0], conf.path);
 	});
 });

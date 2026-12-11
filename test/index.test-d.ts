@@ -325,3 +325,91 @@ new Conf<UnicornFoo>({
 	},
 });
 // --
+
+// -- mutate --
+conf.mutate('hello', value => {
+	expectTypeOf(value).toEqualTypeOf<number | undefined>();
+	return (value ?? 0) + 1;
+});
+conf.mutate('foo', value => {
+	expectTypeOf(value).toEqualTypeOf<string>();
+	return value.toUpperCase();
+});
+conf.mutate('nested.prop', value => {
+	expectTypeOf(value).toEqualTypeOf<number | undefined>();
+	return (value ?? 0) + 1;
+});
+expectTypeOf(conf.mutate('foo', value => value)).toEqualTypeOf<void>();
+// @ts-expect-error - There is no such key
+conf.mutate('missing', () => 1);
+// @ts-expect-error - The mutation must return the type of the key
+conf.mutate('foo', () => 1);
+// @ts-expect-error - The mutation must be a function
+conf.mutate('foo', 'bar');
+// --
+
+// -- merge --
+conf.merge('nested', {prop: 1});
+conf.merge('nested.prop');
+conf.merge('nested');
+expectTypeOf(conf.merge('nested', {prop: 1})).toEqualTypeOf<void>();
+// @ts-expect-error - The key must be a string
+conf.merge(1, {});
+// --
+
+// -- reset --
+conf.reset('foo');
+conf.reset('foo', 'unicorn', 'hello');
+conf.reset('nested.prop');
+conf.reset();
+expectTypeOf(conf.reset('foo')).toEqualTypeOf<void>();
+// @ts-expect-error - There is no such key
+conf.reset('missing');
+// @ts-expect-error - There is no such key
+conf.reset('foo', 'missing');
+// --
+
+// -- onDidAnyChange --
+const offAny = conf.onDidAnyChange((newValue, oldValue) => {
+	expectTypeOf(newValue).toEqualTypeOf<Readonly<UnicornFoo>>();
+	expectTypeOf(oldValue).toEqualTypeOf<Readonly<UnicornFoo> | undefined>();
+});
+expectTypeOf(offAny).toEqualTypeOf<() => void>();
+offAny();
+// @ts-expect-error - The callback is required
+conf.onDidAnyChange();
+// @ts-expect-error - The callback must be a function
+conf.onDidAnyChange('foo');
+// --
+
+// -- Atomic changes --
+expectTypeOf(conf.setAtomicChangeLock()).toEqualTypeOf<Promise<PromiseWithResolvers<void>>>();
+expectTypeOf(conf.setAtomicChangeLock(false)).toEqualTypeOf<Promise<PromiseWithResolvers<void>>>();
+// @ts-expect-error - `shouldWaitForPrevious` is a boolean
+conf.setAtomicChangeLock('yes');
+expectTypeOf(conf.currentAtomicChangeLock).toEqualTypeOf<PromiseWithResolvers<void> | undefined>();
+// @ts-expect-error - `currentAtomicChangeLock` is read-only
+conf.currentAtomicChangeLock = undefined;
+
+expectTypeOf(conf.runAtomicChange(() => undefined)).toEqualTypeOf<Promise<void>>();
+expectTypeOf(conf.runAtomicChange(async () => undefined)).toEqualTypeOf<Promise<void>>();
+// @ts-expect-error - The handler is required
+conf.runAtomicChange();
+// @ts-expect-error - The handler must return nothing
+conf.runAtomicChange(() => 1);
+expectTypeOf(conf.runAtomicChange).parameter(0).toEqualTypeOf<() => void | Promise<void>>();
+// --
+
+// -- Change events --
+expectTypeOf(conf.triggerChangeEvent()).toEqualTypeOf<void>();
+expectTypeOf(conf.events).toEqualTypeOf<EventTarget>();
+// @ts-expect-error - `events` is read-only
+conf.events = new EventTarget();
+// --
+
+// -- Cache and timestamps --
+expectTypeOf(conf.clearCache()).toEqualTypeOf<void>();
+expectTypeOf(conf.lastUpdate).toEqualTypeOf<number>();
+// @ts-expect-error - `lastUpdate` is read-only
+conf.lastUpdate = 0;
+// --

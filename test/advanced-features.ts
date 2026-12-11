@@ -2756,6 +2756,15 @@ describe('schema repair at load', () => {
 			}));
 		});
 
+		// The file `{}` has no property to reset, so the whole store is reset, and the defaults miss the required `b` too
+		it(`${mode} mode - a whole-store reset whose defaults fail the schema throws the violation`, async (t: TestContext) => {
+			await t.assert.rejects(loadRepaired({}, {
+				mode,
+				rootSchema: {required: ['a', 'b']},
+				defaults: {a: 1},
+			}), {message: 'Config schema violation: `` must have required property \'a\'; `` must have required property \'b\''});
+		});
+
 		it(`${mode} mode - \`defaults\` with a key the root must not have fail the load`, async (t: TestContext) => {
 			await t.assert.rejects(loadRepaired({a: 2}, {
 				mode,
