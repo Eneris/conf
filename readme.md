@@ -656,7 +656,7 @@ Calls supplied mutation on the item and replaces it with its result.
 
 Merge the properties of `value` into the object at `key`.
 
-A missing item counts as an empty object. Throws a `TypeError` when the item or `value` is not an object; arrays count as non-objects.
+A missing or `null` item counts as an empty object. Throws a `TypeError` when the item or `value` is not an object; arrays count as non-objects.
 
 #### .get(key, defaultValue?)
 

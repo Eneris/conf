@@ -65,7 +65,7 @@ Based on [conf 16.0.0](https://github.com/sindresorhus/conf/releases/tag/v16.0.0
 - `writeTimeout` option: the first change is written at once, and the changes of the following `writeTimeout` milliseconds are collected into one more write.
 - `initMigration` option: a function that runs once for a config file created from scratch.
 - `.mutate(key, mutation)`, `.load()`, `.flush()`, `.writeToDisk()` and `.hasUnwrittenChanges`.
-- `.merge(key, value)`: merges an object into the object at `key`. A missing item counts as an empty object. Throws a `TypeError` when either side is not an object; arrays count as non-objects.
+- `.merge(key, value)`: merges an object into the object at `key`. A missing or `null` item counts as an empty object. Throws a `TypeError` when either side is not an object; arrays count as non-objects.
 - `.runAtomicChange(handler)`: runs `handler` with change events held back and dispatches one `change` event when it finishes. Atomic changes wait for each other. `.setAtomicChangeLock()` and `.currentAtomicChangeLock` expose the same lock for manual use.
 - `.lastUpdate`: the time in milliseconds of the last change to the store's data made through this instance.
 
