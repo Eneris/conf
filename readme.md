@@ -393,7 +393,7 @@ With `'async'`, the constructor does no file I/O:
 
 - You must await [`.load()`](#load) before you use the store. Reading, watching or changing the store throws until it has resolved, also while the [migrations](#migrations) run. Only the store's own migrations can use it during the load.
 - After that, reads and changes are still synchronous. A change is visible in memory at once and is written to the file in the background.
-- The store writes one thing at a time, and each write takes the latest data. An older write can never replace a newer one.
+- The store writes one thing at a time, and each write takes the latest data. An older write can never replace a newer one, except when [`.flushSync()`](#flushsync) writes during a write in flight: that write then lands on top, and the store writes the latest data once more.
 - Await [`.flush()`](#flush) when the data has to be on disk, for example before the process exits.
 - A failed write does not throw. It is logged with `console.error` (the error only, never the data) and [`.hasUnwrittenChanges`](#hasunwrittenchanges) stays `true`. The next write, `.writeToDisk()` or `.flush()` tries again.
 - The [`watch`](#watch) option and `.clearCache()` are not supported. Both throw.
@@ -429,7 +429,7 @@ Both must return a promise. Setting this option turns on async [`mode`](#mode), 
 > [!NOTE]
 > Before version 16, these functions were synchronous and a store with encryption was read in the constructor.
 
-Nothing is written before `encrypt` has resolved. When it rejects, the write counts as failed.
+Nothing is written before `encrypt` has resolved. When it rejects, the write counts as failed. With [`writeTimeout`](#writetimeout), a change that waits to be written is encrypted ahead, so that [`.flushSync()`](#flushsync) can write it, which means `encrypt` can be called more often than the file is written.
 
 Example with the `safeStorage` module of Electron:
 
@@ -845,6 +845,23 @@ await config.flush();
 
 if (config.hasUnwrittenChanges) {
 	// The last write failed. Call `.flush()` again to retry.
+}
+```
+
+#### .flushSync()
+
+Write what can be written without waiting, before this returns. Use it when the process is about to end and [`.flush()`](#flush) cannot be awaited.
+
+- In sync mode, and in async [`mode`](#mode) without [`encryption`](#encryption), it writes the latest data.
+- With `encryption`, it writes the newest data that `encrypt` has finished, because it cannot wait for `encrypt`. A change that waits for [`writeTimeout`](#writetimeout) is encrypted ahead for this. A change whose encryption is still running is not written.
+
+It never throws: a failed write is logged. Nothing is written when the disk is already up to date, or before `.load()` has finished. Check [`.hasUnwrittenChanges`](#hasunwrittenchanges) afterwards if you need to know whether everything is on disk:
+
+```js
+config.flushSync();
+
+if (config.hasUnwrittenChanges) {
+	// A change was not encrypted in time, or the write failed.
 }
 ```
 

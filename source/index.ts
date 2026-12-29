@@ -276,6 +276,20 @@ export default class Conf<T extends Record<string, any> = Record<string, unknown
 		await this.#persistence.flush();
 	}
 
+	/**
+	Write what can be written without waiting, before this returns. For when the process is about to end and `flush()` cannot be awaited.
+
+	In sync mode, and in async mode without `encryption`, the latest data is written. With `encryption`, the newest data that `encrypt` has finished is written: a change that waits for `writeTimeout` is encrypted ahead, but one whose encryption is still running stays unwritten, and `hasUnwrittenChanges` stays `true`.
+
+	Never throws. A failed write is logged, and `hasUnwrittenChanges` stays `true`. Nothing is written when the disk is already up to date, or before a load has finished.
+	*/
+	flushSync(): void {
+		// As in `writeToDisk()`: before a load has finished there is nothing to write
+		if (this.#loaded.isResolved && !this.#isHoldingWrites) {
+			this.#persistence.flushSync();
+		}
+	}
+
 	clearCache(): void {
 		if (this.#options.mode === 'async') {
 			throw new Error('`clearCache()` is not supported in async mode.');

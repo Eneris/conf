@@ -321,7 +321,7 @@ export type Options<T extends Record<string, unknown>> = {
 	/**
 	Functions that encrypt the serialized config before it is written and decrypt it after it is read. Both are async.
 
-	Setting this option turns on async `mode`.
+	Setting this option turns on async `mode`. With `writeTimeout`, a change that waits to be written is encrypted ahead, so that `flushSync()` can write it.
 	*/
 	encryption?: {
 		encrypt: (data: string) => Promise<Buffer>;

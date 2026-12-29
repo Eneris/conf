@@ -101,6 +101,10 @@ export class Persistence<T extends Record<string, any>> {
 	// Async mode: the write sequence in flight, and whether another write was requested behind it.
 	#writeSequence?: Promise<void>;
 	#isWriteQueued = false;
+	// With `encryption`: the newest finished encryption, the one encryption in flight, and whether the changes that wait are being encrypted ahead.
+	#encrypted?: {revision: number; data: Buffer};
+	#encryption?: Promise<void>;
+	#isEncryptingAhead = false;
 
 	// Does no file I/O
 	constructor(options: PersistenceOptions<T>, getData: () => T, fileSystem: FileSystem = options.mode === 'async' ? asyncFileSystem : syncFileSystem) {
@@ -139,6 +143,11 @@ export class Persistence<T extends Record<string, any>> {
 			this.writeNow();
 			this.#startWriteTimeout();
 		}
+
+		// With `writeTimeout`, a change that waits, for the timer or behind a write in flight, is encrypted in the meantime
+		if (this.#writeTimer && (this.#writePending || this.#isWriteQueued)) {
+			this.#encryptAhead();
+		}
 	}
 
 	/**
@@ -155,7 +164,7 @@ export class Persistence<T extends Record<string, any>> {
 		}
 
 		try {
-			runSync(this.#writeSteps());
+			runSync(writeFileSteps(this.#fileSystem, this.path, this.#serialize(), this.#options.configFileMode));
 			this.#writtenRevision = this.#revision;
 		} catch (error: unknown) {
 			// A store with `onLoadFailure` is meant to keep running, so its failed write is logged as in async mode and the change stays unwritten
@@ -172,14 +181,7 @@ export class Persistence<T extends Record<string, any>> {
 	*/
 	async flush(): Promise<void> {
 		if (this.#options.mode !== 'async') {
-			if (this.hasUnwrittenChanges) {
-				try {
-					this.writeNow();
-				} catch (error: unknown) {
-					this.#logWriteFailure(error);
-				}
-			}
-
+			this.flushSync();
 			return;
 		}
 
@@ -194,6 +196,40 @@ export class Persistence<T extends Record<string, any>> {
 
 			// eslint-disable-next-line no-await-in-loop
 			await this.#writeSequence;
+		}
+	}
+
+	/**
+	Writes what can be written without waiting, before this returns. Never throws: a failed write is logged and leaves `hasUnwrittenChanges` set.
+
+	Sync mode writes the latest data. Async mode writes through the sync file system: the latest data without `encryption`, and with it the newest finished encryption, so a change that is not encrypted yet stays unwritten. There the write timer goes on, and the next write takes what is left.
+	*/
+	flushSync(): void {
+		try {
+			if (!this.hasUnwrittenChanges) {
+				return;
+			}
+
+			if (this.#options.mode !== 'async') {
+				this.writeNow();
+				return;
+			}
+
+			const ready = this.#options.encryption ? this.#encrypted : {revision: this.#revision, data: this.#serialize()};
+
+			if (ready === undefined || ready.revision <= this.#writtenRevision) {
+				return;
+			}
+
+			runSync(writeFileSteps(syncFileSystem, this.path, ready.data, this.#options.configFileMode));
+			this.#writtenRevision = ready.revision;
+
+			// A write in flight lands on top of this one with its older data, so one more write is queued behind it
+			if (this.#writeSequence) {
+				this.#isWriteQueued = true;
+			}
+		} catch (error: unknown) {
+			this.#logWriteFailure(error);
 		}
 	}
 
@@ -232,15 +268,74 @@ export class Persistence<T extends Record<string, any>> {
 		return {data: deserialize ? deserialize(text) : JSON.parse(text) as T};
 	}
 
-	// Serializes, encrypts and writes the latest data
-	* #writeSteps(): Steps {
-		const {encryption, serialize, configFileMode} = this.#options;
+	// Serializes the latest data
+	#serialize(): string {
+		const {serialize} = this.#options;
 		const data = this.#getData();
-		const text = serialize ? serialize(data) : JSON.stringify(data, undefined, '\t');
+		return serialize ? serialize(data) : JSON.stringify(data, undefined, '\t');
+	}
 
-		// Nothing is written before the encryption has succeeded
-		const encoded = encryption ? (yield encryption.encrypt(text)) as Buffer : text;
-		yield * writeFileSteps(this.#fileSystem, this.path, encoded, configFileMode);
+	// Encrypts the latest data and keeps the result with its revision, which is taken in the same tick as the data
+	async #encrypt(): Promise<void> {
+		const revision = this.#revision;
+		const data = await this.#options.encryption!.encrypt(this.#serialize());
+		this.#encrypted = {revision, data};
+	}
+
+	/**
+	Waits until the data of `revision`, or newer data, is encrypted, and gives that encryption.
+
+	One encryption runs at a time for the whole store, ahead or for a write. A caller that finds one running waits for it and ignores its failure. Otherwise it starts one, and rejects when that one fails. So every caller ends after at most one failed encryption of its own.
+	*/
+	async #encryptUpTo(revision: number): Promise<{revision: number; data: Buffer}> {
+		while (this.#encrypted === undefined || this.#encrypted.revision < revision) {
+			if (this.#encryption) {
+				try {
+					// eslint-disable-next-line no-await-in-loop
+					await this.#encryption;
+				} catch {
+					// Whoever started it handles the failure
+				}
+			} else {
+				this.#encryption = this.#encrypt();
+
+				try {
+					// eslint-disable-next-line no-await-in-loop
+					await this.#encryption;
+				} finally {
+					this.#encryption = undefined;
+				}
+			}
+		}
+
+		return this.#encrypted;
+	}
+
+	/**
+	Encrypts the changes that wait to be written, so that `flushSync()` has their ciphertext and the write they wait for has nothing left to encrypt.
+
+	Each revision is tried at most once. A failure is not logged here: the write that the change waits for encrypts again, and logs when that fails too.
+	*/
+	async #encryptAhead(): Promise<void> {
+		if (!this.#options.encryption || this.#isEncryptingAhead) {
+			return;
+		}
+
+		this.#isEncryptingAhead = true;
+		let revision: number | undefined;
+
+		while (revision !== this.#revision) {
+			revision = this.#revision;
+
+			try {
+				// eslint-disable-next-line no-await-in-loop
+				await this.#encryptUpTo(revision);
+			} catch {
+				// Left to the write
+			}
+		}
+
+		this.#isEncryptingAhead = false;
 	}
 
 	#startWriteTimeout() {
@@ -274,7 +369,7 @@ export class Persistence<T extends Record<string, any>> {
 	/**
 	Requests a write of the latest data through the single write sequence of the store.
 
-	A request made while a write is in flight is served right after it, with the data of that moment. So writes never overlap and an older write cannot land on top of a newer one.
+	A request made while a write is in flight is served right after it, with the data of that moment. So writes never overlap and an older write cannot land on top of a newer one. Only `flushSync()` can overlap a write in flight, and the write it queues then puts the latest data back.
 	*/
 	#requestWrite(): void {
 		if (this.#writeSequence) {
@@ -307,8 +402,11 @@ export class Persistence<T extends Record<string, any>> {
 		}
 
 		try {
-			await runAsync(this.#writeSteps());
-			this.#writtenRevision = revision;
+			// Nothing is written before the encryption has succeeded. Without `encryption` nothing is awaited before the file system is reached.
+			const latest = this.#options.encryption ? await this.#encryptUpTo(revision) : {revision, data: this.#serialize()};
+			await runAsync(writeFileSteps(this.#fileSystem, this.path, latest.data, this.#options.configFileMode));
+			// The revision that was written, which is newer than `revision` when the encryption took a later change along
+			this.#writtenRevision = latest.revision;
 		} catch (error: unknown) {
 			this.#logWriteFailure(error);
 		}

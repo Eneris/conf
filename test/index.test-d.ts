@@ -292,6 +292,7 @@ expectTypeOf(asyncConf.load()).toEqualTypeOf<Promise<void>>();
 expectTypeOf(asyncConf.isLoaded).toEqualTypeOf<boolean>();
 expectTypeOf(asyncConf.whenLoaded).toEqualTypeOf<Promise<Conf<UnicornFoo>>>();
 expectTypeOf(asyncConf.flush()).toEqualTypeOf<Promise<void>>();
+expectTypeOf(asyncConf.flushSync()).toEqualTypeOf<void>();
 expectTypeOf(asyncConf.writeToDisk()).toEqualTypeOf<void>();
 expectTypeOf(asyncConf.hasUnwrittenChanges).toEqualTypeOf<boolean>();
 

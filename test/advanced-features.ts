@@ -652,6 +652,28 @@ describe('Advanced Features', () => {
 			};
 		};
 
+		// Holds the first `fs.promises.mkdir` call from now on until `release()`, so that the write behind it stays in flight
+		const holdFirstMkdir = (t: TestContext) => {
+			const realMkdir = fs.promises.mkdir;
+			const held = Promise.withResolvers<void>();
+			let isFirst = true;
+			const mkdir = t.mock.method(fs.promises, 'mkdir', async (...arguments_: Parameters<typeof realMkdir>) => {
+				if (isFirst) {
+					isFirst = false;
+					await held.promise;
+				}
+
+				return realMkdir(...arguments_);
+			});
+
+			return {
+				callCount: () => mkdir.mock.callCount(),
+				release() {
+					held.resolve();
+				},
+			};
+		};
+
 		it('the constructor does no file I/O', async () => {
 			const cwd = path.join(createTempDirectory(), 'missing');
 			const conf = new Conf({cwd, mode: 'async'});
@@ -1447,6 +1469,620 @@ describe('Advanced Features', () => {
 			}, refusal);
 			t.assert.strictEqual(read.mock.callCount(), 0);
 			t.assert.strictEqual(conf.get('foo'), 'bar');
+		});
+
+		it('`flushSync()` writes a change that waits for `writeTimeout`, from the ciphertext that was made ahead', async () => {
+			// Nothing is held back: `calls` only records what was encrypted
+			const held = createHeldEncryption();
+			held.releaseAll();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('count', 1);
+			await until(() => !conf.hasUnwrittenChanges);
+
+			// Waits for `writeTimeout`
+			conf.set('count', 2);
+			// One turn of the event loop, in which the waiting change is encrypted
+			await setTimeout(1);
+
+			conf.flushSync();
+			assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			// `flushSync()` itself encrypts nothing
+			assert.deepStrictEqual(held.calls.map(call => JSON.parse(call.data) as unknown), [{count: 1}, {count: 2}]);
+
+			// Stops the `writeTimeout` timer
+			conf.writeToDisk();
+		});
+
+		it('`flush()` writes the ciphertext that was made ahead and does not encrypt again', async () => {
+			// Nothing is held back: `calls` only records what was encrypted
+			const held = createHeldEncryption();
+			held.releaseAll();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('count', 1);
+			await until(() => !conf.hasUnwrittenChanges);
+
+			// Waits for `writeTimeout`, and is encrypted in the meantime
+			conf.set('count', 2);
+			await setTimeout(1);
+			assert.deepStrictEqual(held.calls.map(call => JSON.parse(call.data) as unknown), [{count: 1}, {count: 2}]);
+
+			await conf.flush();
+			assert.strictEqual(held.calls.length, 2);
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+		});
+
+		it('`flushSync()` writes the newest finished encryption and leaves a change that is not encrypted yet unwritten', async (t: TestContext) => {
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('count', 1);
+			held.calls[0]!.release();
+			await until(() => !conf.hasUnwrittenChanges);
+
+			conf.set('count', 2);
+			await until(() => held.calls.length === 2);
+			held.calls[1]!.release();
+			// One turn of the event loop, in which the store keeps the ciphertext
+			await setTimeout(1);
+
+			// Its encryption stays held
+			conf.set('count', 3);
+			await until(() => held.calls.length === 3);
+
+			const syncWrites = t.mock.method(fs, 'mkdirSync');
+			conf.flushSync();
+			t.assert.strictEqual(syncWrites.mock.callCount(), 1);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			// Nothing newer is encrypted: nothing is written
+			conf.flushSync();
+			t.assert.strictEqual(syncWrites.mock.callCount(), 1);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			held.calls[2]!.release();
+			await conf.flush();
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 3});
+		});
+
+		for (const isEncrypted of [true, false]) {
+			it(`${isEncrypted ? 'with' : 'without'} encryption - an older write in flight that lands after \`flushSync()\` is followed by a write of the latest data`, async (t: TestContext) => {
+				// Nothing is held back: `calls` only records what was encrypted
+				const held = createHeldEncryption();
+				held.releaseAll();
+				const readFile = isEncrypted ? readEncodedFile : readPlainFile;
+				const conf = new Conf({
+					cwd: createTempDirectory(),
+					writeTimeout: 60_000,
+					...(isEncrypted ? {encryption: held.encryption} : {mode: 'async'}),
+				});
+				await conf.load();
+				// Installed after the load, which creates the directory of a missing file itself
+				const mkdir = holdFirstMkdir(t);
+
+				conf.set('count', 1);
+				await until(() => mkdir.callCount() === 1);
+
+				// Waits for `writeTimeout`, behind the write of 1 that is in flight
+				conf.set('count', 2);
+				// One turn of the event loop, in which the waiting change is encrypted
+				await setTimeout(1);
+
+				conf.flushSync();
+				t.assert.deepStrictEqual(readFile(conf.path), {count: 2});
+
+				// The write of 1 lands on top. One more write puts the latest data back, without a `flush()`.
+				mkdir.release();
+				await until(() => mkdir.callCount() === 2 && !conf.hasUnwrittenChanges);
+				t.assert.deepStrictEqual(readFile(conf.path), {count: 2});
+				t.assert.strictEqual(held.calls.length, isEncrypted ? 2 : 0);
+
+				// Stops the `writeTimeout` timer
+				conf.writeToDisk();
+			});
+		}
+
+		it('a failed encryption ahead is not tried again while nothing changes, and the next write tries once more and logs', async (t: TestContext) => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const crashes = collectCrashes();
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+
+			try {
+				await conf.load();
+
+				conf.set('count', 1);
+				held.calls[0]!.release();
+				await until(() => !conf.hasUnwrittenChanges);
+
+				conf.set('count', 2);
+				await until(() => held.calls.length === 2);
+				held.calls[1]!.fail(new Error('encryption failed'));
+				// `unhandledRejection` is raised after the microtask queue has drained
+				await setTimeout(50);
+				t.assert.strictEqual(held.calls.length, 2);
+				t.assert.strictEqual(logged.mock.callCount(), 0);
+
+				conf.flushSync();
+				t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 1});
+				t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+				t.assert.strictEqual(logged.mock.callCount(), 0);
+
+				// The write encrypts once more. When that fails too, it is logged once.
+				const flushing = conf.flush();
+				await until(() => held.calls.length === 3);
+				held.calls[2]!.fail(new Error('encryption failed again'));
+				await flushing;
+				t.assert.strictEqual(held.calls.length, 3);
+				t.assert.strictEqual(logged.mock.callCount(), 1);
+				t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+				held.releaseAll();
+				await conf.flush();
+				t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+			} finally {
+				crashes.stop();
+			}
+
+			t.assert.deepStrictEqual(crashes.reported, []);
+		});
+
+		it('a failed `flushSync()` is logged without the data, does not throw, and leaves the change unwritten', async (t: TestContext) => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const conf = new Conf({cwd: createTempDirectory(), encryption, writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('secret', 'first-value');
+			await until(() => !conf.hasUnwrittenChanges);
+
+			// Waits for `writeTimeout`
+			conf.set('secret', 'second-value');
+			// One turn of the event loop, in which the waiting change is encrypted
+			await setTimeout(1);
+
+			const failingWrite = t.mock.method(fs, 'mkdirSync', () => {
+				throw Object.assign(new Error('EACCES: simulated failure'), {code: 'EACCES'});
+			});
+			conf.flushSync();
+			t.assert.strictEqual(failingWrite.mock.callCount(), 1);
+			t.assert.strictEqual(logged.mock.callCount(), 1);
+			const loggedText = inspect(logged.mock.calls[0]!.arguments);
+			t.assert.ok(loggedText.includes(conf.path));
+			t.assert.ok(loggedText.includes('EACCES'));
+			t.assert.ok(!loggedText.includes('first-value'));
+			t.assert.ok(!loggedText.includes('second-value'));
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {secret: 'first-value'});
+
+			failingWrite.mock.restore();
+			await conf.flush();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {secret: 'second-value'});
+		});
+
+		for (const mode of ['async', 'sync'] as const) {
+			it(`${mode} mode without encryption - \`flushSync()\` writes a change that waits for \`writeTimeout\` before it returns`, async () => {
+				const conf = new Conf({cwd: createTempDirectory(), mode, writeTimeout: 60_000});
+				await conf.load();
+
+				conf.set('count', 1);
+				await until(() => !conf.hasUnwrittenChanges);
+
+				// Waits for `writeTimeout`
+				conf.set('count', 2);
+				assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+				conf.flushSync();
+				assert.deepStrictEqual(readPlainFile(conf.path), {count: 2});
+				assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+				// Stops the `writeTimeout` timer, which `flushSync()` leaves running in async mode
+				if (mode === 'async') {
+					conf.writeToDisk();
+				}
+			});
+		}
+
+		it('sync mode - a failed `flushSync()` is logged and does not throw', (t: TestContext) => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const conf = new Conf({cwd: createTempDirectory(), writeTimeout: 60_000});
+
+			conf.set('count', 1);
+			// Waits for `writeTimeout`
+			conf.set('count', 2);
+
+			const failingWrite = t.mock.method(fs, 'mkdirSync', () => {
+				throw Object.assign(new Error('EACCES: simulated failure'), {code: 'EACCES'});
+			});
+			conf.flushSync();
+			t.assert.strictEqual(logged.mock.callCount(), 1);
+			t.assert.ok(inspect(logged.mock.calls[0]!.arguments).includes('EACCES'));
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+			t.assert.deepStrictEqual(readPlainFile(conf.path), {count: 1});
+
+			failingWrite.mock.restore();
+			conf.flushSync();
+			t.assert.strictEqual(logged.mock.callCount(), 1);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+			t.assert.deepStrictEqual(readPlainFile(conf.path), {count: 2});
+		});
+
+		it('`flushSync()` writes nothing before `load()` and nothing inside a migration, whose changes are written when the load finishes', async () => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const original = JSON.stringify({legacy: 'value'});
+			fs.writeFileSync(configPath, original);
+			let fileInsideMigration: string | undefined;
+
+			const conf = new Conf<Record<string, unknown>>({
+				cwd,
+				mode: 'async',
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						store.set('migrated', true);
+						store.flushSync();
+						fileInsideMigration = fs.readFileSync(configPath, 'utf8');
+					},
+				},
+			});
+
+			conf.flushSync();
+			assert.strictEqual(fs.readFileSync(configPath, 'utf8'), original);
+
+			await conf.load();
+			assert.strictEqual(fileInsideMigration, original);
+
+			await conf.flush();
+			assert.deepStrictEqual(readPlainFile(configPath), {legacy: 'value', migrated: true, __internal__: {migrations: {version: '1.0.0'}}});
+		});
+
+		it('a change made behind a write in flight is encrypted ahead, also when it does not wait for `writeTimeout`', async (t: TestContext) => {
+			// Nothing is held back: `calls` only records what was encrypted
+			const held = createHeldEncryption();
+			held.releaseAll();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+			// Installed after the load, which creates the directory of a missing file itself
+			const mkdir = holdFirstMkdir(t);
+
+			conf.set('count', 1);
+			await until(() => mkdir.callCount() === 1);
+
+			// Stops the `writeTimeout` timer, so the next change is requested at once, behind the write of 1 that is in flight
+			conf.writeToDisk();
+			conf.set('count', 2);
+			// One turn of the event loop, in which the waiting change is encrypted
+			await setTimeout(1);
+			t.assert.deepStrictEqual(held.calls.map(call => JSON.parse(call.data) as unknown), [{count: 1}, {count: 2}]);
+			t.assert.strictEqual(mkdir.callCount(), 1);
+
+			conf.flushSync();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+
+			// The write of 1 lands on top, and the write behind it puts the latest data back
+			mkdir.release();
+			await until(() => mkdir.callCount() === 2 && !conf.hasUnwrittenChanges);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+			t.assert.strictEqual(held.calls.length, 2);
+
+			// Stops the `writeTimeout` timer
+			conf.writeToDisk();
+		});
+
+		it('a write that waited for an encryption ahead that failed encrypts the latest data itself and logs nothing', async (t: TestContext) => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('count', 1);
+			held.calls[0]!.release();
+			await until(() => !conf.hasUnwrittenChanges);
+
+			// Encrypted ahead, and that encryption stays held
+			conf.set('count', 2);
+			await until(() => held.calls.length === 2);
+
+			conf.set('count', 3);
+			const flushing = conf.flush();
+			held.calls[1]!.fail(new Error('encryption failed'));
+			held.releaseAll();
+			await flushing;
+
+			t.assert.deepStrictEqual(held.calls.map(call => JSON.parse(call.data) as unknown), [{count: 1}, {count: 2}, {count: 3}]);
+			t.assert.strictEqual(logged.mock.callCount(), 0);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 3});
+		});
+
+		// Holds every `fs.promises.mkdir` call from now on, so that each background write can be let through or failed on its own
+		const holdEveryMkdir = (t: TestContext) => {
+			const realMkdir = fs.promises.mkdir;
+			const calls: Array<PromiseWithResolvers<void>> = [];
+			t.mock.method(fs.promises, 'mkdir', async (...arguments_: Parameters<typeof realMkdir>) => {
+				const held = Promise.withResolvers<void>();
+				calls.push(held);
+				await held.promise;
+				return realMkdir(...arguments_);
+			});
+
+			return calls;
+		};
+
+		it('`flushSync()` writes a change whose own write is still in flight', async (t: TestContext) => {
+			const held = createHeldEncryption();
+			held.releaseAll();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+			const mkdirs = holdEveryMkdir(t);
+
+			// The first change after an idle time is written at once. Its ciphertext is ready, and the file write is held.
+			conf.set('count', 1);
+			await until(() => mkdirs.length === 1);
+			t.assert.strictEqual(fs.existsSync(conf.path), false);
+
+			conf.flushSync();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 1});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+			mkdirs[0]!.resolve();
+			await conf.flush();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 1});
+			t.assert.strictEqual(held.calls.length, 1);
+
+			// Stops the `writeTimeout` timer
+			conf.writeToDisk();
+		});
+
+		it('`flushSync()` before anything is encrypted writes nothing and logs nothing', async (t: TestContext) => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('count', 1);
+			conf.flushSync();
+			t.assert.strictEqual(fs.existsSync(conf.path), false);
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+			t.assert.strictEqual(logged.mock.callCount(), 0);
+
+			held.releaseAll();
+			await conf.flush();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 1});
+
+			// Stops the `writeTimeout` timer, which a `flush()` that only waits for the write in flight leaves running
+			conf.writeToDisk();
+		});
+
+		// The app calls `flushSync()` once per window when the session ends
+		for (const kind of ['encrypted', 'plain async', 'sync'] as const) {
+			it(`${kind} store - repeated \`flushSync()\` calls write a change once, and a store with nothing unwritten is not written`, async (t: TestContext) => {
+				const kindOptions = {encrypted: {encryption}, 'plain async': {mode: 'async'}, sync: {}} as const;
+				const conf = new Conf({cwd: createTempDirectory(), writeTimeout: 60_000, ...kindOptions[kind]});
+				await conf.load();
+				const syncWrites = t.mock.method(fs, 'mkdirSync');
+
+				// Nothing was ever changed
+				conf.flushSync();
+				conf.flushSync();
+				t.assert.strictEqual(syncWrites.mock.callCount(), 0);
+				t.assert.strictEqual(fs.existsSync(conf.path), false);
+
+				conf.set('count', 1);
+				await until(() => !conf.hasUnwrittenChanges);
+				// Waits for `writeTimeout`
+				conf.set('count', 2);
+				await setTimeout(1);
+				const writesBefore = syncWrites.mock.callCount();
+
+				conf.flushSync();
+				conf.flushSync();
+				conf.flushSync();
+				t.assert.strictEqual(syncWrites.mock.callCount(), writesBefore + 1);
+				t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+				// Stops the `writeTimeout` timer
+				conf.writeToDisk();
+			});
+		}
+
+		for (const outcome of ['succeeds', 'fails'] as const) {
+			it(`a change made while an encryption ahead runs is encrypted after it, one at a time, also when that one ${outcome}`, async (t: TestContext) => {
+				const logged = t.mock.method(console, 'error', () => {});
+				const held = createHeldEncryption();
+				const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+				await conf.load();
+
+				conf.set('count', 1);
+				held.calls[0]!.release();
+				await until(() => !conf.hasUnwrittenChanges);
+
+				conf.set('count', 2);
+				await until(() => held.calls.length === 2);
+				conf.set('count', 3);
+				await setTimeout(1);
+				// The encryption of 2 is still running: no second one beside it
+				t.assert.strictEqual(held.calls.length, 2);
+
+				if (outcome === 'succeeds') {
+					held.calls[1]!.release();
+				} else {
+					held.calls[1]!.fail(new Error('encryption failed'));
+				}
+
+				// Without any `flush()`
+				await until(() => held.calls.length === 3);
+				held.calls[2]!.release();
+				await setTimeout(1);
+
+				conf.flushSync();
+				t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 3});
+				t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+				t.assert.strictEqual(held.calls.length, 3);
+				t.assert.strictEqual(logged.mock.callCount(), 0);
+
+				// Stops the `writeTimeout` timer
+				conf.writeToDisk();
+			});
+		}
+
+		it('a write waits for the encryption that runs, and `flushSync()` can write its result while the write goes on', async () => {
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+
+			conf.set('count', 1);
+			held.calls[0]!.release();
+			await until(() => !conf.hasUnwrittenChanges);
+
+			// Encrypted ahead, and that encryption stays held
+			conf.set('count', 2);
+			await until(() => held.calls.length === 2);
+			conf.set('count', 3);
+			const flushing = conf.flush();
+			await setTimeout(1);
+			assert.strictEqual(held.calls.length, 2);
+
+			held.calls[1]!.release();
+			await until(() => held.calls.length === 3);
+			// The encryption of 3 is running, that of 2 is done
+			conf.flushSync();
+			assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			held.calls[2]!.release();
+			await flushing;
+			assert.strictEqual(held.calls.length, 3);
+			assert.strictEqual(conf.hasUnwrittenChanges, false);
+			assert.deepStrictEqual(readEncodedFile(conf.path), {count: 3});
+		});
+
+		it('every `flushSync()` puts the newest data on disk, also after an older write in flight has landed on top of it', async (t: TestContext) => {
+			const held = createHeldEncryption();
+			held.releaseAll();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+			const mkdirs = holdEveryMkdir(t);
+
+			conf.set('count', 1);
+			await until(() => mkdirs.length === 1);
+
+			conf.set('count', 2);
+			await setTimeout(1);
+			conf.flushSync();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+
+			conf.set('count', 3);
+			await setTimeout(1);
+			conf.flushSync();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 3});
+
+			// The write of 1 lands on top, and the write that repairs that is held
+			mkdirs[0]!.resolve();
+			await until(() => mkdirs.length === 2);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 1});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			conf.flushSync();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 3});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+			mkdirs[1]!.resolve();
+			await conf.flush();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 3});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+			t.assert.strictEqual(held.calls.length, 3);
+
+			// Stops the `writeTimeout` timer
+			conf.writeToDisk();
+		});
+
+		it('an older write in flight that fails after `flushSync()` leaves the newest data on disk and the store clean', async (t: TestContext) => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const held = createHeldEncryption();
+			held.releaseAll();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+			const mkdirs = holdEveryMkdir(t);
+
+			conf.set('count', 1);
+			await until(() => mkdirs.length === 1);
+			conf.set('count', 2);
+			await setTimeout(1);
+			conf.flushSync();
+
+			mkdirs[0]!.reject(new Error('EACCES: simulated failure'));
+			await until(() => logged.mock.callCount() === 1);
+			// Time for the queued write, which has nothing to do
+			await setTimeout(10);
+			t.assert.strictEqual(mkdirs.length, 1);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+
+			// Stops the `writeTimeout` timer
+			conf.writeToDisk();
+		});
+
+		it('when the write that repairs an overtaken `flushSync()` fails, the next `flushSync()` writes the newest data again', async (t: TestContext) => {
+			const logged = t.mock.method(console, 'error', () => {});
+			const held = createHeldEncryption();
+			held.releaseAll();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 60_000});
+			await conf.load();
+			const mkdirs = holdEveryMkdir(t);
+
+			conf.set('count', 1);
+			await until(() => mkdirs.length === 1);
+			conf.set('count', 2);
+			await setTimeout(1);
+			conf.flushSync();
+
+			mkdirs[0]!.resolve();
+			await until(() => mkdirs.length === 2);
+			mkdirs[1]!.reject(new Error('EACCES: simulated failure'));
+			await until(() => logged.mock.callCount() === 1);
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 1});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			conf.flushSync();
+			t.assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+			t.assert.strictEqual(held.calls.length, 2);
+
+			// Stops the `writeTimeout` timer
+			conf.writeToDisk();
+		});
+
+		it('a change that `flushSync()` could not write is written when `writeTimeout` ends', async () => {
+			const held = createHeldEncryption();
+			const conf = new Conf({cwd: createTempDirectory(), encryption: held.encryption, writeTimeout: 1000});
+			await conf.load();
+
+			// 1 is written at once, 2 waits for `writeTimeout`
+			conf.set('count', 1);
+			conf.set('count', 2);
+			held.calls[0]!.release();
+			await until(() => held.calls.length === 2 && fs.existsSync(conf.path));
+			await setTimeout(10);
+
+			// The encryption of 2 is still running
+			conf.flushSync();
+			assert.deepStrictEqual(readEncodedFile(conf.path), {count: 1});
+			assert.strictEqual(conf.hasUnwrittenChanges, true);
+
+			// No `flush()` and no further change: only the timer can bring 2 to the disk
+			held.releaseAll();
+			await until(() => !conf.hasUnwrittenChanges);
+			assert.deepStrictEqual(readEncodedFile(conf.path), {count: 2});
 		});
 	});
 });
@@ -2325,7 +2961,10 @@ describe('A failed read or decryption is retried once', () => {
 				store.writeToDisk();
 			}],
 			['`flush()`', (store: Conf) => {
-				void store.flush();
+				store.flush();
+			}],
+			['`flushSync()`', (store: Conf) => {
+				store.flushSync();
 			}],
 		] as const) {
 			it(`sync mode - a migration that calls ${name} and then throws, followed by a failed reset, leaves the file untouched`, (t: TestContext) => {
@@ -2377,6 +3016,32 @@ describe('A failed read or decryption is retried once', () => {
 						store.set('a', 1);
 						store.writeToDisk();
 						void store.flush();
+						fileInsideMigration = realReadFileSync(configPath, 'utf8');
+					},
+				},
+				onLoadFailure() {},
+			});
+
+			t.assert.strictEqual(fileInsideMigration, original);
+			t.assert.deepStrictEqual(readJson(configPath), {old: true, a: 1, __internal__: {migrations: {version: '1.0.0'}}});
+			t.assert.strictEqual(conf.hasUnwrittenChanges, false);
+		});
+
+		// Guard: the same for `flushSync()`, which writes at once outside a load
+		it('sync mode - a migration that calls `flushSync()` and succeeds writes nothing inside the load, and its changes are on disk afterwards', (t: TestContext) => {
+			const cwd = createTempDirectory();
+			const configPath = path.join(cwd, 'config.json');
+			const original = JSON.stringify({old: true});
+			fs.writeFileSync(configPath, original);
+			let fileInsideMigration: string | undefined;
+
+			const conf = new Conf({
+				cwd,
+				projectVersion: '1.0.0',
+				migrations: {
+					'1.0.0'(store) {
+						store.set('a', 1);
+						store.flushSync();
 						fileInsideMigration = realReadFileSync(configPath, 'utf8');
 					},
 				},

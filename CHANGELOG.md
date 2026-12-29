@@ -2,6 +2,16 @@
 
 Changes in `@eneris/conf`, a fork of [sindresorhus/conf](https://github.com/sindresorhus/conf). Version numbers follow the upstream version the fork is based on.
 
+## Unreleased
+
+### Added
+
+- `.flushSync()`: writes what can be written without waiting, before it returns, for when the process is about to end and `.flush()` cannot be awaited. In sync mode, and in async mode without `encryption`, it writes the latest data. With `encryption` it writes the newest data that `encrypt` has finished, so a change whose encryption is still running stays unwritten and `.hasUnwrittenChanges` stays `true`. It never throws: a failed write is logged. When it writes during a write in flight, the store writes the latest data once more after that write has landed.
+
+### Changed
+
+- With `encryption` and `writeTimeout`, a change that waits to be written is encrypted ahead, one encryption at a time, and the write uses that result. So `encrypt` can be called more often than the file is written; before, it was called once per write. A failed encryption ahead is not logged: the write encrypts again and logs when that fails too.
+
 ## 16.1.1 - 2026-12-11
 
 ### Breaking
