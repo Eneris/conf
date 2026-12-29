@@ -2,7 +2,7 @@
 
 Changes in `@eneris/conf`, a fork of [sindresorhus/conf](https://github.com/sindresorhus/conf). Version numbers follow the upstream version the fork is based on.
 
-## Unreleased
+## 16.2.0 - 2026-12-29
 
 ### Added
 
